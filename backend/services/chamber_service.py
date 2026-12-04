@@ -17,6 +17,15 @@ from engine.interface import AgoraEngine
 logger = logging.getLogger("agora.chamber")
 
 
+# Model ids llm-sidecar serves without an OpenRouter key: local Ollama, the
+# Claude subscription (claude/*) and the Anthropic API (claude-api/*).
+_KEYLESS_PREFIXES = ("ollama/", "claude/", "claude-api/")
+
+
+def _is_openrouter(model: str | None) -> bool:
+    return not (model or "").startswith(_KEYLESS_PREFIXES)
+
+
 def submit_statement(db: Session, council_id: str, statement: str, bypass_pre_check: bool = False) -> list[dict]:
     """
     Run a deliberation: submit a statement to a council and get responses.
@@ -36,11 +45,11 @@ def submit_statement(db: Session, council_id: str, statement: str, bypass_pre_ch
     # OpenRouter at all. If every model that could be used (the three slots
     # plus any per-councillor explicit override) is an `ollama/*` id, we can
     # run entirely locally without a key.
-    needs_openrouter = any(not (m or "").startswith("ollama/") for m in tier_models.values())
+    needs_openrouter = any(_is_openrouter(m) for m in tier_models.values())
     if not needs_openrouter:
         # Check councillor-specific overrides too
         overrides = [c.model_override for c in db.query(CouncillorRow).filter(CouncillorRow.council_id == council_id).all()]
-        needs_openrouter = any(o and not o.startswith("ollama/") for o in overrides)
+        needs_openrouter = any(o and _is_openrouter(o) for o in overrides)
     api_key = settings_service.get_api_key(db) if needs_openrouter else None
     if needs_openrouter and not api_key:
         return [{"type": "error", "data": {"message": "Please add your OpenRouter API key in Settings before running a deliberation. (Or assign Ollama models to all three tiers to run fully local.)"}}]
@@ -159,6 +168,7 @@ async def submit_statement_streaming(
     model_override: str | None = None,
     model_overrides: dict | None = None,
     force_web_search: bool = False,
+    rounds: int = 1,
 ):
     """Async generator. Streams events from the engine to the API layer (and
     out to the user) as they happen, while persisting completed councillor
@@ -183,10 +193,10 @@ async def submit_statement_streaming(
     elif model_override:
         tier_models = {"fast": model_override, "balanced": model_override, "powerful": model_override}
 
-    needs_openrouter = any(not (m or "").startswith("ollama/") for m in tier_models.values())
+    needs_openrouter = any(_is_openrouter(m) for m in tier_models.values())
     if not needs_openrouter:
         overrides = [c.model_override for c in db.query(CouncillorRow).filter(CouncillorRow.council_id == council_id).all()]
-        needs_openrouter = any(o and not o.startswith("ollama/") for o in overrides)
+        needs_openrouter = any(o and _is_openrouter(o) for o in overrides)
     api_key = settings_service.get_api_key(db) if needs_openrouter else None
     if needs_openrouter and not api_key:
         yield {"type": "error", "data": {"message": "Please add your OpenRouter API key in Settings before running a deliberation. (Or assign Ollama models to all three tiers to run fully local.)"}}
@@ -198,6 +208,7 @@ async def submit_statement_streaming(
         council_id=council_id,
         statement=statement,
         status="in_progress",
+        rounds=rounds,
     )
     db.add(session)
     db.commit()
@@ -252,6 +263,7 @@ async def submit_statement_streaming(
             bypass_pre_check=bypass_pre_check,
             pre_check_enabled=council.pre_check_enabled if council.pre_check_enabled is not None else True,
             coordinator_model_tier=council.coordinator_model_tier,
+            rounds=rounds,
         ):
             etype = ev.type
             data = ev.data
@@ -269,6 +281,7 @@ async def submit_statement_streaming(
                     total_tokens=data.get("total_tokens", 0),
                     cost_usd=data.get("cost_usd", 0.0),
                     sort_order=sort_idx,
+                    round_number=data.get("round", 1),
                 )
                 sort_idx += 1
                 db.add(resp)
@@ -362,6 +375,7 @@ def get_session_detail(db: Session, session_id: str) -> dict | None:
             "total_tokens": r.total_tokens or 0,
             "cost_usd": r.cost_usd or 0,
             "sort_order": r.sort_order,
+            "round_number": r.round_number or 1,
         })
 
     return {
@@ -376,6 +390,7 @@ def get_session_detail(db: Session, session_id: str) -> dict | None:
         "total_tokens": session.total_tokens or 0,
         "duration_seconds": session.duration_seconds,
         "model_summary": session.model_summary,
+        "rounds": session.rounds or 1,
         "created_at": session.created_at,
         "completed_at": session.completed_at,
         "responses": response_list,

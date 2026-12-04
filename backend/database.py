@@ -108,6 +108,7 @@ class SessionRow(Base):
     total_tokens = Column(Integer, default=0)
     duration_seconds = Column(Float, nullable=True)
     model_summary = Column(Text, nullable=True)
+    rounds = Column(Integer, default=1)
     created_at = Column(Text, default=lambda: datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"))
     completed_at = Column(Text, nullable=True)
     council = relationship("CouncilRow")
@@ -127,6 +128,7 @@ class ResponseRow(Base):
     total_tokens = Column(Integer, default=0)
     cost_usd = Column(Float, default=0.0)
     sort_order = Column(Integer, default=0)
+    round_number = Column(Integer, default=1)
     created_at = Column(Text, default=lambda: datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"))
     session = relationship("SessionRow", back_populates="responses")
     councillor = relationship("CouncillorRow")
@@ -148,9 +150,27 @@ class CachedModelRow(Base):
 
 # ─── Init ──────────────────────────────────────────────────────────────────
 
+# Columns added after a table first shipped. create_all() never alters an
+# existing table, so these are added in place on startup — no manual
+# migration script to forget.
+_ADDED_COLUMNS = [
+    ("sessions", "rounds", "INTEGER DEFAULT 1"),
+    ("responses", "round_number", "INTEGER DEFAULT 1"),
+]
+
+
+def _add_missing_columns():
+    with engine.begin() as conn:
+        for table, column, ddl in _ADDED_COLUMNS:
+            have = {row[1] for row in conn.exec_driver_sql(f"PRAGMA table_info({table})")}
+            if column not in have:
+                conn.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+
+
 def init_db():
-    """Create all tables if they don't exist."""
+    """Create all tables if they don't exist, and add any newer columns."""
     Base.metadata.create_all(bind=engine)
+    _add_missing_columns()
 
 
 def get_db():
