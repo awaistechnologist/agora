@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react'
+import { Fragment, useState, useEffect, useRef } from 'react'
 import { useParams } from 'react-router-dom'
 import { Send, Loader, DollarSign, Clock, Brain, AlertTriangle, Copy, Check } from 'lucide-react'
 import PreCheckCard from '../components/PreCheckCard'
@@ -48,6 +48,13 @@ const BUDGETS = [
     { key: 'best', label: 'Best', hint: 'Top-tier paid models. Highest quality, highest cost.' },
 ]
 
+// Debate rounds per run. 1 = everyone answers once; more = each councillor
+// reads the previous round and rebuts or updates. Each round is another call
+// per councillor, so cost and time grow with it.
+const ROUND_OPTIONS = [1, 2, 3, 4, 5]
+
+const sameSlot = (r, d) => r.councillor_id === d.councillor_id && (r.round || 1) === (d.round || 1)
+
 const PERSPECTIVE_COLORS = {
     supportive: '#34B87A',
     neutral: '#6B7280',
@@ -68,6 +75,7 @@ export default function Chamber() {
     const [preCheckData, setPreCheckData] = useState(null)
     // Auto-pick mode state
     const [budget, setBudget] = useState('free')
+    const [rounds, setRounds] = useState(1)
     const [designing, setDesigning] = useState(false)
     const [proposal, setProposal] = useState(null)
     const containerRef = useRef(null)
@@ -94,6 +102,8 @@ export default function Chamber() {
                 setSelectedCouncil(data.council_id || '')
                 // Map stored responses to the same shape the live submit uses
                 setResponses((data.responses || []).map(r => ({
+                    councillor_id: r.councillor_id,
+                    round: r.round_number || 1,
                     councillor_name: r.councillor_name,
                     councillor_role: r.councillor_role,
                     response_text: r.response_text,
@@ -137,9 +147,10 @@ export default function Chamber() {
         if (t === 'councillor_start') {
             setPreCheckData(null)
             setResponses(prev => {
-                if (prev.find(r => r.councillor_id === d.councillor_id)) return prev
+                if (prev.find(r => sameSlot(r, d))) return prev
                 return [...prev, {
                     councillor_id: d.councillor_id,
+                    round: d.round || 1,
                     councillor_name: d.councillor_name,
                     councillor_role: d.councillor_role || '',
                     response_text: '',
@@ -151,15 +162,15 @@ export default function Chamber() {
             scrollToBottom()
         } else if (t === 'councillor_token') {
             setResponses(prev => prev.map(r =>
-                r.councillor_id === d.councillor_id
+                sameSlot(r, d)
                     ? { ...r, response_text: (r.response_text || '') + (d.delta || '') }
                     : r
             ))
         } else if (t === 'councillor_response') {
             // Final councillor data — merge with any token-built text we already have.
             setResponses(prev => prev.map(r =>
-                r.councillor_id === d.councillor_id
-                    ? { ...r, ...d, streaming: false }
+                sameSlot(r, d)
+                    ? { ...r, ...d, round: d.round || 1, streaming: false }
                     : r
             ))
         } else if (t === 'verdict_start') {
@@ -207,6 +218,7 @@ export default function Chamber() {
                     model_override: modelOverride || null,
                     model_overrides: modelOverrides || null,
                     force_web_search: !!forceWebSearch,
+                    rounds,
                 }),
             })
             if (!res.ok || !res.body) {
@@ -447,6 +459,41 @@ export default function Chamber() {
                             </p>
                         </div>
                     )}
+
+                    {/* Debate rounds for this run */}
+                    <div style={{ marginTop: '10px' }}>
+                        <label style={{ display: 'block', fontSize: '12px', fontWeight: 500, color: '#9CA3AF', marginBottom: '6px' }}>
+                            Debate rounds
+                        </label>
+                        <div style={{ display: 'flex', gap: '6px' }}>
+                            {ROUND_OPTIONS.map(n => {
+                                const on = rounds === n
+                                return (
+                                    <button
+                                        key={n}
+                                        onClick={() => setRounds(n)}
+                                        disabled={isRunning}
+                                        title={n === 1 ? 'Each councillor answers once' : `${n} rounds: councillors respond to each other`}
+                                        style={{
+                                            flex: 1, padding: '8px 12px', borderRadius: '8px',
+                                            fontSize: '13px', fontWeight: on ? 600 : 500,
+                                            background: on ? 'var(--color-primary)' : 'transparent',
+                                            color: on ? '#fff' : '#6B7280',
+                                            border: on ? '1px solid var(--color-primary)' : '1px solid #E5E7EB',
+                                            cursor: isRunning ? 'not-allowed' : 'pointer', transition: 'all 0.15s',
+                                        }}
+                                    >
+                                        {n}
+                                    </button>
+                                )
+                            })}
+                        </div>
+                        <p style={{ fontSize: '11px', color: '#9CA3AF', marginTop: '6px', lineHeight: 1.4 }}>
+                            {rounds === 1
+                                ? 'Each councillor answers once, then the coordinator synthesises.'
+                                : `From round 2, every councillor reads the previous round and rebuts or updates. About ${rounds}× the time and cost.`}
+                        </p>
+                    </div>
                 </div>
 
                 {/* Symptom Checker Warning */}
@@ -597,10 +644,26 @@ export default function Chamber() {
                 {/* Councillor Response Cards */}
                 {responses.map((d, idx) => {
                     const stanceStyle = STANCE_COLORS[d.stance] || STANCE_COLORS.neutral
-                    const avatarColor = AVATARS[idx % AVATARS.length]
+                    // Colour by councillor, not by card, so a councillor keeps
+                    // the same avatar colour across rounds.
+                    const firstIdx = responses.findIndex(r => r.councillor_id && r.councillor_id === d.councillor_id)
+                    const avatarColor = AVATARS[(firstIdx === -1 ? idx : firstIdx) % AVATARS.length]
+                    const multiRound = responses.some(r => (r.round || 1) > 1)
+                    const newRound = multiRound && (idx === 0 || (responses[idx - 1].round || 1) !== (d.round || 1))
                     return (
+                        <Fragment key={idx}>
+                        {newRound && (
+                            <div style={{
+                                display: 'flex', alignItems: 'center', gap: '10px',
+                                fontSize: '12px', fontWeight: 600, color: '#6B7280',
+                                textTransform: 'uppercase', letterSpacing: '0.06em',
+                                marginTop: idx === 0 ? 0 : '8px',
+                            }}>
+                                <span>Round {d.round || 1}</span>
+                                <span style={{ flex: 1, height: '1px', background: '#E5E7EB' }} />
+                            </div>
+                        )}
                         <div
-                            key={idx}
                             className="animate-fade-in-up"
                             style={{
                                 background: '#fff',
@@ -705,6 +768,7 @@ export default function Chamber() {
                                 {!d.streaming && d.response_text && <CopyButton text={d.response_text} />}
                             </div>
                         </div>
+                        </Fragment>
                     )
                 })}
 

@@ -34,6 +34,8 @@ Track all deliberations, costs, and token usage at a glance.
 ## Features
 
 -   **Multi-Agent Deliberation**: Different personas argue from unique perspectives.
+-   **Multi-Round Debates**: Choose 1–5 rounds per run (up to 10 via API/MCP). From round 2, every councillor reads the previous round and rebuts, concedes or updates; the coordinator synthesises the whole debate.
+-   **Claude Subscription Models**: Councillors can use `claude/sonnet`, `claude/opus` or `claude/haiku` through llm-sidecar's Claude provider, with no OpenRouter key needed.
 -   **OpenRouter Integration**: Access hundreds of LLMs via a single API.
 -   **Free Model Support**: Works seamlessly with free models like **DeepSeek V3 (Free)** via OpenRouter.
 -   **Local Privacy**: Custom council configurations and chat history are stored locally in SQLite (`data/agora.db`).
@@ -101,7 +103,7 @@ Agora can run as a **local MCP server**, letting any MCP-compatible AI app call 
 |------|-------------|
 | `list_councils` | List all active councils |
 | `get_council_details` | Get councillors and metadata for a specific council |
-| `run_deliberation` | Submit a statement and receive the full verdict |
+| `run_deliberation` | Submit a statement and receive the full verdict (optional `rounds` for a multi-round debate) |
 | `verify_claims` | Fact-check claims against fresh web evidence |
 | `search_web` | Free web search (news + web) |
 

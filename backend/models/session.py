@@ -20,6 +20,10 @@ class SubmitRequest(BaseModel):
     # web search disabled. Always uses the "local" (DuckDuckGo) provider so
     # this works with Ollama models too.
     force_web_search: bool = False
+    # Debate rounds for this run. 1 = everyone answers once (the classic
+    # flow). >1 = from round 2 each councillor reads the previous round and
+    # rebuts or updates before the coordinator synthesises all of it.
+    rounds: int = Field(default=1, ge=1, le=10)
 
 
 class ResponseSchema(BaseModel):
@@ -35,6 +39,7 @@ class ResponseSchema(BaseModel):
     total_tokens: int = 0
     cost_usd: float = 0.0
     sort_order: int = 0
+    round_number: int = 1
 
     class Config:
         from_attributes = True

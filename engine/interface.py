@@ -41,6 +41,44 @@ def _usage(u) -> "UsageData":
     )
 
 
+MAX_ROUNDS = 10
+
+
+def _round_prompt(statement: str, c: dict, rnd: int, rounds: int, previous: list[dict]) -> str:
+    """What a councillor is asked in a given round. Round 1 is the statement
+    itself; later rounds add the previous round's transcript and a brief to
+    engage with it rather than restate an opening position."""
+    if rnd == 1 or not previous:
+        if rounds > 1:
+            return (
+                f"{statement}\n\n(This is round 1 of a {rounds}-round debate. Give your "
+                "opening position. You will see the others' arguments in the next round.)"
+            )
+        return statement
+
+    transcript = "\n\n".join(
+        f"--- {r['councillor_name']}{' (you)' if r['councillor_id'] == c['id'] else ''} ---\n"
+        f"{r['response_text']}"
+        for r in previous
+    )
+    final = rnd == rounds
+    brief = (
+        "This is the FINAL round. Give your closing position: what you now believe, "
+        "what changed over the debate and why, the strongest point you could not answer, "
+        "and the one thing you think the others still get wrong."
+        if final else
+        "Respond to the debate so far. Do not restate your opening. Engage directly with "
+        "the strongest arguments against you, naming the councillor. Concede anything you "
+        "now think is right, sharpen or update your position, and bring a new argument, "
+        "example or piece of evidence that moves the debate forward."
+    )
+    return (
+        f"ORIGINAL STATEMENT:\n{statement}\n\n"
+        f"This is round {rnd} of {rounds}. Here is what each councillor said in round {rnd - 1}:\n\n"
+        f"{transcript}\n\n{brief}"
+    )
+
+
 @dataclass
 class CouncillorResult:
     councillor_id: str
@@ -472,9 +510,16 @@ class AgoraEngine:
         bypass_pre_check: bool = False,
         pre_check_enabled: bool = True,
         coordinator_model_tier: str | None = None,
+        rounds: int = 1,
     ) -> AsyncGenerator[SessionEvent, None]:
         """Stream a full deliberation as events. Councillors run in parallel
-        and each emits per-token deltas; the coordinator streams too."""
+        and each emits per-token deltas; the coordinator streams too.
+
+        `rounds` > 1 turns it into a debate: in every round after the first,
+        each councillor reads what the whole council said in the previous
+        round and must rebut, concede or update. Councillors within a round
+        still run in parallel. The coordinator reads every round."""
+        rounds = max(1, min(int(rounds or 1), MAX_ROUNDS))
 
         # ── tier model resolution (same as sync version) ──
         if isinstance(default_models, str):
@@ -556,7 +601,7 @@ class AgoraEngine:
                 base = base + "\n\n" + search_context
             return base
 
-        async def run_one(c: dict):
+        async def run_one(c: dict, rnd: int, user_message: str):
             try:
                 model = c.get("model_override") or resolve_tier(c.get("model_tier"))
                 if web_search_enabled and use_online_model_suffix and not model.startswith(OLLAMA_PREFIX):
@@ -568,18 +613,20 @@ class AgoraEngine:
                     "councillor_name": c["name"],
                     "councillor_role": c.get("expertise_area", ""),
                     "model_used": model,
+                    "round": rnd,
                 }))
 
                 text_parts: list[str] = []
                 usage_data = None
                 async for chunk in self._call_llm_stream(
-                    model, build_system_prompt(c), statement
+                    model, build_system_prompt(c), user_message
                 ):
                     if chunk["type"] == "token":
                         text_parts.append(chunk["text"])
                         await queue.put(SessionEvent("councillor_token", {
                             "councillor_id": c["id"],
                             "delta": chunk["text"],
+                            "round": rnd,
                         }))
                     elif chunk["type"] == "usage":
                         usage_data = chunk["data"]
@@ -599,6 +646,7 @@ class AgoraEngine:
                     "completion_tokens": u["completion_tokens"],
                     "total_tokens": u["total_tokens"],
                     "cost_usd": u["cost"],
+                    "round": rnd,
                 }))
             except Exception as e:
                 await queue.put(SessionEvent("councillor_response", {
@@ -610,26 +658,45 @@ class AgoraEngine:
                     "model_used": c.get("model_override") or resolve_tier(c.get("model_tier")),
                     "cost_usd": 0,
                     "error": True,
+                    "round": rnd,
                 }))
             finally:
                 await queue.put(DONE)
 
-        tasks = [asyncio.create_task(run_one(c)) for c in councillors]
-        remaining = len(tasks)
-        while remaining > 0:
-            item = await queue.get()
-            if item is DONE:
-                remaining -= 1
-                continue
-            if item.type == "councillor_response":
-                all_responses.append(item.data)
-                if not item.data.get("error"):
-                    total_usage.prompt_tokens += item.data.get("prompt_tokens", 0) or 0
-                    total_usage.completion_tokens += item.data.get("completion_tokens", 0) or 0
-                    total_usage.total_tokens += item.data.get("total_tokens", 0) or 0
-                    total_usage.cost += item.data.get("cost_usd", 0.0) or 0.0
-            yield item
-        await asyncio.gather(*tasks, return_exceptions=True)
+        order = {c["id"]: i for i, c in enumerate(councillors)}
+        previous_round: list[dict] = []
+        for rnd in range(1, rounds + 1):
+            if rounds > 1:
+                yield SessionEvent("round_start", {"round": rnd, "total_rounds": rounds})
+            tasks = [
+                asyncio.create_task(run_one(
+                    c, rnd, _round_prompt(statement, c, rnd, rounds, previous_round)
+                ))
+                for c in councillors
+            ]
+            this_round: list[dict] = []
+            remaining = len(tasks)
+            while remaining > 0:
+                item = await queue.get()
+                if item is DONE:
+                    remaining -= 1
+                    continue
+                if item.type == "councillor_response":
+                    all_responses.append(item.data)
+                    this_round.append(item.data)
+                    if not item.data.get("error"):
+                        total_usage.prompt_tokens += item.data.get("prompt_tokens", 0) or 0
+                        total_usage.completion_tokens += item.data.get("completion_tokens", 0) or 0
+                        total_usage.total_tokens += item.data.get("total_tokens", 0) or 0
+                        total_usage.cost += item.data.get("cost_usd", 0.0) or 0.0
+                yield item
+            await asyncio.gather(*tasks, return_exceptions=True)
+            # Council order, not finish order, so the next round reads the
+            # transcript the same way every time.
+            previous_round = sorted(
+                (r for r in this_round if not r.get("error")),
+                key=lambda r: order.get(r["councillor_id"], 0),
+            )
 
         # ── Phase 2: streaming coordinator ──
         ci = coordinator_instructions or (
@@ -647,10 +714,24 @@ class AgoraEngine:
         )
         ci = f"Current Date: {current_date}\n\n" + ci
 
-        synthesis_message = f'ORIGINAL STATEMENT:\n"{statement}"\n\nCOUNCILLOR RESPONSES:\n\n'
-        for r in all_responses:
-            synthesis_message += f"--- {r['councillor_name']} ({r.get('councillor_role', '')}) ---\n"
-            synthesis_message += f"{r['response_text']}\n\n"
+        synthesis_message = f'ORIGINAL STATEMENT:\n"{statement}"\n\n'
+        if rounds > 1:
+            synthesis_message += (
+                f"The council debated this over {rounds} rounds. In each round after "
+                "the first, every councillor had read the previous round and responded "
+                "to it. Pay attention to how positions moved: who conceded what, which "
+                "arguments survived, and what was still contested at the end.\n\n"
+            )
+        synthesis_message += "COUNCILLOR RESPONSES:\n\n"
+        for rnd in range(1, rounds + 1):
+            if rounds > 1:
+                synthesis_message += f"=== ROUND {rnd} ===\n\n"
+            for r in sorted(
+                (x for x in all_responses if x.get("round", 1) == rnd and not x.get("error")),
+                key=lambda x: order.get(x["councillor_id"], 0),
+            ):
+                synthesis_message += f"--- {r['councillor_name']} ({r.get('councillor_role', '')}) ---\n"
+                synthesis_message += f"{r['response_text']}\n\n"
         synthesis_message += "Please synthesise these perspectives into a clear, balanced verdict."
 
         coordinator_model = resolve_tier(coordinator_model_tier)
@@ -694,7 +775,11 @@ class AgoraEngine:
                 total_usage.cost += verdict_usage["cost"]
 
             model_counts: dict[str, int] = {}
+            seen_ids: set[str] = set()
             for r in all_responses:
+                if r["councillor_id"] in seen_ids:
+                    continue
+                seen_ids.add(r["councillor_id"])
                 mu = r.get("model_used", "") or ""
                 short = mu.split("/")[-1] if "/" in mu else mu
                 if short:
@@ -707,7 +792,8 @@ class AgoraEngine:
                 "total_cost_usd": round(total_usage.cost, 6),
                 "total_tokens": total_usage.total_tokens,
                 "model_summary": model_summary,
-                "councillor_count": len([r for r in all_responses if not r.get("error")]),
+                "councillor_count": len({r["councillor_id"] for r in all_responses if not r.get("error")}),
+                "rounds": rounds,
                 "verdict_cost_usd": round((verdict_usage or {}).get("cost", 0.0), 6) if verdict_usage else 0.0,
                 "verdict_tokens": (verdict_usage or {}).get("total_tokens", 0) if verdict_usage else 0,
             })

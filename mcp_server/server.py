@@ -149,10 +149,11 @@ def get_council_details(council: str) -> dict:
 
 
 @mcp.tool()
-def run_deliberation(
+async def run_deliberation(
     statement: str,
     council: str = "default-general",
     bypass_pre_check: bool = False,
+    rounds: int = 1,
 ) -> dict:
     """
     Submit a statement to an Agora council for multi-perspective deliberation.
@@ -167,6 +168,10 @@ def run_deliberation(
                           Use list_councils to see all options.
         bypass_pre_check: Skip the pre-check that asks clarifying questions.
                           Set to True if you've already provided full context.
+        rounds:           Debate rounds, 1-10 (default 1). With more than one,
+                          every councillor reads the previous round and rebuts
+                          or updates before the coordinator synthesises. Each
+                          extra round costs another call per councillor.
 
     Returns a dict with:
       - verdict:      The coordinator's final synthesis
@@ -184,23 +189,17 @@ def run_deliberation(
                 "error": f"No active council found matching '{council}'. Use list_councils() to see available councils."
             }
 
-        # Check API key is configured
-        api_key = settings_service.get_api_key(db)
-        if not api_key:
-            return {
-                "error": (
-                    "No OpenRouter API key configured. "
-                    "Please open the Agora web UI (http://localhost:8080) and add your key in Settings."
-                )
-            }
-
-        # Run the deliberation (synchronous — blocks until complete)
-        events = chamber_service.submit_statement(
-            db,
-            council_id=row.id,
-            statement=statement,
-            bypass_pre_check=bypass_pre_check,
-        )
+        # Councillors run in parallel. The service reports a missing
+        # OpenRouter key itself, and only when a model actually needs one
+        # (ollama/ and claude/ models don't).
+        rounds = max(1, min(int(rounds or 1), 10))
+        events = [
+            ev async for ev in chamber_service.submit_statement_streaming(
+                db, row.id, statement,
+                bypass_pre_check=bypass_pre_check, rounds=rounds,
+            )
+            if not ev.get("type", "").endswith("_token")
+        ]
 
         # Parse events into a clean response
         verdict_text = None
@@ -223,6 +222,7 @@ def run_deliberation(
                     "stance": d.get("stance", "neutral"),
                     "model": d.get("model_used", ""),
                     "cost_usd": d.get("cost_usd", 0),
+                    "round": d.get("round", 1),
                 })
             elif t == "verdict":
                 verdict_text = d.get("verdict_text", "")
@@ -257,7 +257,8 @@ def run_deliberation(
             "statement": statement,
             "verdict": verdict_text or "(no verdict generated)",
             "confidence": confidence,
-            "councillor_count": len(responses),
+            "councillor_count": len({r["councillor"] for r in responses}),
+            "rounds": rounds,
             "responses": responses,
             "total_cost_usd": round(total_cost, 6),
             "total_tokens": total_tokens,

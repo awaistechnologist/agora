@@ -68,6 +68,7 @@ async def submit_statement_stream(body: SubmitRequest, db: Session = Depends(get
                 model_override=body.model_override,
                 model_overrides=body.model_overrides,
                 force_web_search=body.force_web_search,
+                rounds=body.rounds,
             ):
                 yield f"data: {json.dumps(event)}\n\n"
         except Exception as e:
