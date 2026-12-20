@@ -13,17 +13,13 @@ from sqlalchemy.orm import Session
 from backend.database import SessionRow, ResponseRow, CouncilRow, CouncillorRow
 from backend.services import settings_service
 from engine.interface import AgoraEngine
+from engine.llm import needs_openrouter_key
 
 logger = logging.getLogger("agora.chamber")
 
 
-# Model ids llm-sidecar serves without an OpenRouter key: local Ollama, the
-# Claude subscription (claude/*) and the Anthropic API (claude-api/*).
-_KEYLESS_PREFIXES = ("ollama/", "claude/", "claude-api/")
-
-
 def _is_openrouter(model: str | None) -> bool:
-    return not (model or "").startswith(_KEYLESS_PREFIXES)
+    return needs_openrouter_key(model)
 
 
 def submit_statement(db: Session, council_id: str, statement: str, bypass_pre_check: bool = False) -> list[dict]:

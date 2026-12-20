@@ -37,52 +37,63 @@ Track all deliberations, costs, and token usage at a glance.
 -   **Multi-Round Debates**: Choose 1–5 rounds per run (up to 10 via API/MCP). From round 2, every councillor reads the previous round and rebuts, concedes or updates; the coordinator synthesises the whole debate.
 -   **Claude Subscription Models**: Councillors can use `claude/sonnet`, `claude/opus` or `claude/haiku` through llm-sidecar's Claude provider, with no OpenRouter key needed.
 -   **OpenRouter Integration**: Access hundreds of LLMs via a single API.
--   **Free Model Support**: Works seamlessly with free models like **DeepSeek V3 (Free)** via OpenRouter.
+-   **Free and Local Models**: free OpenRouter models, local Ollama models, or a mix per councillor.
 -   **Local Privacy**: Custom council configurations and chat history are stored locally in SQLite (`data/agora.db`).
 -   **Web Search**: Equip your council with real-time web search — free local search (DuckDuckGo, or SearXNG when available) or OpenRouter's online models.
 -   **Claim Verification**: Fact-check statements against live web evidence, with sources.
 -   **Cost Tracking**: Monitor token usage and costs per session.
 -   **Powered by [llm-sidecar](https://github.com/awaistechnologist/llm-sidecar)**: every model call, search and fact-check goes through llm-sidecar, installed automatically as a Python dependency (no daemon needed).
 
-## Getting Started
+## Requirements
 
-### Prerequisites
+-   **macOS or Linux** (Windows isn't supported yet).
+-   **Python 3.12+**. [uv](https://docs.astral.sh/uv/) is recommended: setup then installs the exact versions in `uv.lock`. Without uv it falls back to pip and `requirements.txt` (exported from the same lock).
+-   **Node.js 20.19+** for building the frontend (`frontend/.nvmrc` says 22).
+-   **At least one source of models**, any of:
+    -   an [OpenRouter](https://openrouter.ai) API key (many models are free);
+    -   [Ollama](https://ollama.com) with a model pulled, for fully local councils;
+    -   the Claude subscription through llm-sidecar's `claude/` provider.
 
--   **Python 3.10+**
--   **Node.js 18+** (for building the frontend)
--   **OpenRouter API Key**: Get one at [openrouter.ai](https://openrouter.ai). (Many models are free!).
-
-### Installation
-
-1.  **Clone the repository**:
-    ```bash
-    git clone https://github.com/yourusername/agora.git
-    cd agora
-    ```
-
-2.  **Run the installer**:
-    ```bash
-    ./install.sh
-    ```
-    This sets up a Python virtual environment, installs dependencies (including [llm-sidecar](https://github.com/awaistechnologist/llm-sidecar)), and builds the React frontend.
-
-    > Upgrading from an earlier version? `git pull` then `./start.sh` — it installs any new dependencies automatically.
-
-3.  **Configure Environment**:
-    Create a `.env` file in the root directory:
-    ```bash
-    echo "OPENROUTER_API_KEY=sk-or-v1-..." > .env
-    ```
-
-### Usage
-
-Start the application:
+## Setup
 
 ```bash
-./start.sh
+git clone https://github.com/awaistechnologist/agora.git
+cd agora
+make setup        # or ./install.sh
+make doctor       # checks what's installed and how to fix anything missing
 ```
 
-Visit **http://localhost:8080** in your browser.
+`make setup` creates `./venv`, installs the Python dependencies (including [llm-sidecar](https://github.com/awaistechnologist/llm-sidecar)), and installs and builds the React frontend.
+
+Your OpenRouter key, if you use one, goes in the **Settings** page or in `.env` (copy `.env.example`; every value is optional). If llm-sidecar already has a key on this machine, Agora uses it when it has none of its own.
+
+> Upgrading? `git pull` then `make dev`: it re-installs the Python dependencies whenever `uv.lock` has changed.
+
+## Run
+
+```bash
+make dev          # or ./start.sh
+```
+
+Then open **http://localhost:3610**. 3610 is Agora's default port; set `AGORA_PORT` in `.env` to change it. If the port is already taken, Agora says so and exits rather than stopping whatever holds it.
+
+## Test
+
+```bash
+make test
+```
+
+## Data and licences
+
+Nothing is downloaded at setup beyond the Python and npm packages. The default councils ship in `defaults/` (MIT, like the rest of the repo). Your councils, history and encrypted key stay in `data/` (gitignored). Statements you submit are sent to whichever model a councillor uses: your own machine for `ollama/` and `local/` models, OpenRouter or Anthropic otherwise.
+
+## Models and llm-sidecar
+
+Every model call, web search and claim check goes through llm-sidecar, used in-process as a library (`engine/llm.py`). Integrated against **llm-sidecar 0.15**. After upgrading it, check what changed with `whats_new(since="0.15.0")` and act on anything under `action_required`.
+
+-   **Choosing models.** Settings has three slots: fast, balanced and powerful. Each takes a model id or `auto`, which asks llm-sidecar for a model it has just verified is answering (local when there's no OpenRouter key). Councillors can be pinned to a model, e.g. `claude/sonnet` or `ollama/llama3.2`.
+-   **Auto-pick** uses llm-sidecar's picker to find three working models in the chosen budget.
+-   **One exception:** `backend/services/model_service.py` reads OpenRouter's public model catalogue (names and prices) for the Settings model browser, and checks a pasted key. It makes no model calls.
 
 ## Project Structure
 
@@ -92,6 +103,7 @@ Visit **http://localhost:8080** in your browser.
 -   `mcp_server/`: Local MCP server — exposes councils as AI tools.
 -   `spec/`: HOCON specifications for councils.
 -   `data/`: Local SQLite database (gitignored).
+-   `scripts/doctor.sh`: `make doctor`.
 
 ## 🔌 MCP Server (Claude Desktop / Cursor / Windsurf)
 
@@ -109,10 +121,12 @@ Agora can run as a **local MCP server**, letting any MCP-compatible AI app call 
 
 ### Setup
 
-**1. Run the installer** (first time only — installs the `mcp` dependency):
+**1. Run the setup** (first time only):
 ```bash
-./install.sh
+make setup
 ```
+
+Or skip steps 2–3: `make mcp` configures Claude Code, Claude Desktop, Cursor and others for you.
 
 **2. Find your venv Python path:**
 ```bash
@@ -148,7 +162,7 @@ pwd  # note the repo path, e.g. /Users/you/agora
 
 **4. Restart your AI app.** The Agora tools will appear automatically.
 
-> **Note:** Configure your OpenRouter API key via the Agora web UI (`./start.sh` → Settings), or run councils fully locally with Ollama. If you already have llm-sidecar configured on this machine, Agora uses its key when Agora has none of its own. The MCP server shares the same local database.
+> **Note:** Configure your OpenRouter API key via the Agora web UI (`make dev` → Settings), or run councils fully locally with Ollama. If you already have llm-sidecar configured on this machine, Agora uses its key when Agora has none of its own. The MCP server shares the same local database.
 
 ### Example prompt (Claude Desktop)
 *"Use the agora tool to run my idea 'a local-first habit tracker with AI coaching' through the Idea Validator council."*

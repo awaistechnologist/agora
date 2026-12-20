@@ -1,0 +1,34 @@
+# Agora's Python dependencies. The exact versions are pinned in uv.lock;
+# requirements.txt is exported from it (`make lock`) for installs without uv.
+[project]
+name = "agora"
+version = "0.5.0"
+description = "Many voices. Better decisions. A council of AI personas that deliberates on a statement."
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+dependencies = [
+    # Every model call, web search and claim check goes through llm-sidecar,
+    # used in-process as a library (see engine/llm.py).
+    "llm-sidecar>=0.15.0,<0.16",
+    "fastapi",
+    "uvicorn[standard]",
+    "sqlalchemy",
+    "aiosqlite",
+    "python-dotenv",
+    "httpx>=0.28.0",
+    "cryptography",
+    "pydantic",
+    "sse-starlette",
+    "mcp>=1.0.0",
+]
+
+[dependency-groups]
+dev = ["pytest"]
+
+[tool.uv]
+# An application, not a library: install its dependencies, don't build it.
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -9,9 +9,9 @@ class SettingsResponse(BaseModel):
     openrouter_key_preview: str = ""  # last 4 chars only
     # Three named default-model slots. "Balanced" is the everyday default;
     # councils and councillors can opt into Fast or Powerful per role.
-    default_model_fast: str = "openai/gpt-4o"
-    default_model_balanced: str = "openai/gpt-4o"
-    default_model_powerful: str = "openai/gpt-4o"
+    default_model_fast: str = "auto"
+    default_model_balanced: str = "auto"
+    default_model_powerful: str = "auto"
     created_at: Optional[str] = None
     updated_at: Optional[str] = None
 

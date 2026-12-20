@@ -1,5 +1,11 @@
 """
 Model service — OpenRouter model discovery, caching, and pricing.
+
+Documented exception to "every model call goes through llm-sidecar": this
+module makes NO model calls. It reads OpenRouter's public catalogue (ids,
+names, prices, image pricing) for the Settings model browser, and checks
+that a pasted key is accepted. Every completion, pretest and verification
+goes through engine/llm.py.
 """
 
 import os
@@ -33,7 +39,7 @@ def fetch_models_from_openrouter(api_key: str) -> list[dict]:
             # params={"supported_parameters": "tools"}, # specific filtering removed
             headers={
                 "Authorization": f"Bearer {api_key}",
-                "HTTP-Referer": "http://localhost:8080",
+                "HTTP-Referer": "https://github.com/awaistechnologist/agora",
                 "X-Title": "Agora",
             },
             timeout=30.0,
@@ -143,7 +149,7 @@ def test_api_key(api_key: str) -> tuple[bool, int]:
             # params={"supported_parameters": "tools"}, # specific filtering removed
             headers={
                 "Authorization": f"Bearer {api_key}",
-                "HTTP-Referer": "http://localhost:8080",
+                "HTTP-Referer": "https://github.com/awaistechnologist/agora",
                 "X-Title": "Agora",
             },
             timeout=15.0,

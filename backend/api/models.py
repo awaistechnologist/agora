@@ -31,62 +31,36 @@ def refresh_models(db: Session = Depends(get_db)):
 
 @router.get("/test-free")
 async def test_free_models(db: Session = Depends(get_db)):
-    """Test all free models on OpenRouter to see which ones work."""
-    from fastapi.responses import StreamingResponse
-    import httpx
+    """Test every free OpenRouter model to see which ones answer right now.
+    The catalogue and each tiny test call go through llm-sidecar."""
+    import asyncio
     import json
-    
+    from fastapi.responses import StreamingResponse
+    from llm_sidecar import catalogue
+    from backend.services import model_picker
+    from engine.llm import get_sidecar
+
     api_key = settings_service.get_api_key(db)
-    
+
     async def event_stream():
         if not api_key:
             yield f"data: {json.dumps({'error': 'No API key set'})}\n\n"
             return
-            
+
         yield f"data: {json.dumps({'status': 'fetching'})}\n\n"
-        
         try:
-            async with httpx.AsyncClient(timeout=30.0) as client:
-                resp = await client.get("https://openrouter.ai/api/v1/models")
-                models_data = resp.json().get("data", [])
+            sc = get_sidecar(api_key)
+            listed = await asyncio.to_thread(catalogue.openrouter_models, sc.config, True)
+            free_models = [m.id for m in listed if m.is_free and not m.is_local]
         except Exception as e:
             yield f"data: {json.dumps({'error': f'Failed to fetch models: {str(e)}'})}\n\n"
             return
-            
-        free_models = []
-        for m in models_data:
-            pricing = m.get("pricing", {})
-            try:
-                if float(pricing.get("prompt", -1)) == 0.0 and float(pricing.get("completion", -1)) == 0.0:
-                    free_models.append(m["id"])
-            except:
-                pass
-                
+
         yield f"data: {json.dumps({'status': 'testing', 'total': len(free_models)})}\n\n"
-        
-        headers = {
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-            "HTTP-Referer": "https://github.com/awaistechnologist/agora",
-            "X-Title": "Agora Testing"
-        }
-        
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            for m in free_models:
-                payload = {
-                    "model": m,
-                    "messages": [{"role": "user", "content": "Reply with 'OK' and nothing else."}],
-                    "max_tokens": 10
-                }
-                try:
-                    res = await client.post("https://openrouter.ai/api/v1/chat/completions", headers=headers, json=payload)
-                    if res.status_code == 200 and "choices" in res.json():
-                        yield f"data: {json.dumps({'model': m, 'result': 'success'})}\n\n"
-                    else:
-                        yield f"data: {json.dumps({'model': m, 'result': 'failed'})}\n\n"
-                except Exception:
-                    yield f"data: {json.dumps({'model': m, 'result': 'failed'})}\n\n"
-                    
+        for m in free_models:
+            ok, _reason = await asyncio.to_thread(model_picker.pretest, db, m)
+            yield f"data: {json.dumps({'model': m, 'result': 'success' if ok else 'failed'})}\n\n"
+
         yield f"data: {json.dumps({'status': 'done'})}\n\n"
 
     return StreamingResponse(event_stream(), media_type="text/event-stream")
