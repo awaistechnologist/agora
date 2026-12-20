@@ -8,7 +8,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import run  # noqa: E402
 from engine.interface import _round_prompt  # noqa: E402
-from engine.llm import needs_openrouter_key, resolve_model  # noqa: E402
+from engine.llm import needs_openrouter_key, resolve_model, route  # noqa: E402
 
 
 def test_default_port_matches_registry(monkeypatch):
@@ -34,9 +34,20 @@ def test_concrete_model_ids_pass_through_unchanged():
 
 def test_which_models_need_an_openrouter_key():
     for keyless in ("auto", "fast", "Balanced", "", None, "ollama/x", "local/omlx/x",
-                    "claude/opus", "claude-api/sonnet"):
+                    "claude/opus", "claude-api/sonnet", "local", "local-alt", "local-code"):
         assert not needs_openrouter_key(keyless), keyless
-    assert needs_openrouter_key("z-ai/glm-4.5-air:free")
+    for keyed in ("z-ai/glm-4.5-air:free", "free", "cheap", "best"):
+        assert needs_openrouter_key(keyed), keyed
+
+
+def test_names_are_routed_as_jobs_budgets_tiers_or_ids():
+    assert route("local-alt") == {"model": "local-alt"}
+    assert route("Free") == {"budget": "free"}
+    assert route("auto") == {"tier": "balanced"}
+    assert route(None) == {"tier": "balanced"}
+    assert route("powerful") == {"tier": "powerful"}
+    assert route("claude/sonnet") == {"model": "claude/sonnet"}
+    assert resolve_model("local") == "local"  # resolved by the sidecar at call time
 
 
 def test_round_one_is_the_statement():

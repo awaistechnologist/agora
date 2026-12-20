@@ -89,9 +89,14 @@ Nothing is downloaded at setup beyond the Python and npm packages. The default c
 
 ## Models and llm-sidecar
 
-Every model call, web search and claim check goes through llm-sidecar, used in-process as a library (`engine/llm.py`). Integrated against **llm-sidecar 0.15**. After upgrading it, check what changed with `whats_new(since="0.15.0")` and act on anything under `action_required`.
+Every model call, web search and claim check goes through llm-sidecar, used in-process as a library (`engine/llm.py`). Integrated against **llm-sidecar 0.16**. After upgrading it, check what changed with `whats_new(since="0.16.0")` and act on anything under `action_required`.
 
--   **Choosing models.** Settings has three slots: fast, balanced and powerful. Each takes a model id or `auto`, which asks llm-sidecar for a model it has just verified is answering (local when there's no OpenRouter key). Councillors can be pinned to a model, e.g. `claude/sonnet` or `ollama/llama3.2`.
+-   **Choosing models.** Settings has three slots: fast, balanced and powerful. Each takes an exact model id, or a job that llm-sidecar fills:
+    -   `auto`: a model it has just verified is answering (local when there's no OpenRouter key);
+    -   `local`, `local-alt`: a model on this Mac, and a different one for a second opinion. These never leave the Mac and are never swapped for another model;
+    -   `free`, `cheap`, `best`: an OpenRouter model in that budget (cloud, needs a key).
+
+    Councillors can also be pinned to a model, e.g. `claude/sonnet` or `ollama/llama3.2`.
 -   **Auto-pick** uses llm-sidecar's picker to find three working models in the chosen budget.
 -   **One exception:** `backend/services/model_service.py` reads OpenRouter's public model catalogue (names and prices) for the Settings model browser, and checks a pasted key. It makes no model calls.
 
