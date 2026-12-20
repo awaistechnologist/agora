@@ -1,15 +1,49 @@
-# Model calls, web search and claim verification all go through llm-sidecar
-# (used in-process as a library — no daemon needed). It also brings httpx,
-# ddgs, fastapi, uvicorn, pydantic and mcp; they are listed below anyway
-# because Agora imports them directly.
-llm-sidecar>=0.12.0,<0.13
-fastapi
-uvicorn[standard]
-sqlalchemy
-aiosqlite
-python-dotenv
-httpx>=0.28.0
-cryptography
-pydantic
-sse-starlette
-mcp>=1.0.0
+# Generated from uv.lock by `make lock`. Do not edit: change pyproject.toml.
+# Used by install.sh / install.bat when uv is not installed.
+aiosqlite==0.22.1
+annotated-doc==0.0.7
+annotated-types==0.8.0
+anyio==4.16.0
+attrs==26.1.0
+certifi==2026.11.20
+cffi==2.1.1 ; platform_python_implementation != 'PyPy'
+click==8.5.1
+cryptography==51.0.1
+ddgs==9.16.1
+fastapi==0.168.3
+h11==0.16.0
+httpcore==1.0.9
+httpcore2==2.18.1 ; sys_platform != 'emscripten'
+httptools==0.9.0
+httpx==0.29.0
+httpx2==2.18.1
+httpx2-jsfetch==1.0 ; sys_platform == 'emscripten'
+idna==3.22
+jsonschema==4.26.0
+jsonschema-specifications==2025.9.1
+llm-sidecar==0.15.0
+lxml==6.2.1
+mcp==2.4.0
+mcp-types==2.4.0
+opentelemetry-api==1.46.2
+primp==2.0.2
+pycparser==3.12 ; implementation_name != 'PyPy' and platform_python_implementation != 'PyPy'
+pydantic==2.14.4
+pydantic-core==2.50.5
+pyjwt==2.15.1
+python-dotenv==1.2.4
+python-multipart==0.0.37
+pywin32==312 ; sys_platform == 'win32'
+pyyaml==6.0.5
+referencing==0.37.0
+rpds-py==2026.9.1
+sqlalchemy==2.1.10
+sse-starlette==4.0.1
+starlette==1.11.2
+truststore==0.10.5 ; sys_platform != 'emscripten'
+typing-extensions==4.16.0
+typing-inspection==0.4.5
+uvicorn==0.58.0
+uvloop==0.24.0 ; platform_python_implementation != 'PyPy' and sys_platform != 'cygwin' and sys_platform != 'win32'
+watchfiles==1.3.0
+websockets==17.4

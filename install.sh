@@ -36,28 +36,35 @@ fi
 
 echo "✅ Found compatible Python: $($PYTHON_CMD --version)"
 
-if [ ! -d "venv" ]; then
-    echo "📦 Creating Python virtual environment using $PYTHON_CMD..."
-    $PYTHON_CMD -m venv venv
-else
-    echo "✅ Virtual environment already exists."
-fi
-
 echo "📦 Installing Python dependencies..."
-source venv/bin/activate
-pip install -q --upgrade pip
-pip install -q -r requirements.txt
+if command -v uv >/dev/null 2>&1; then
+    # Exact versions from uv.lock, into ./venv (where start.sh and the MCP
+    # config expect them).
+    UV_PROJECT_ENVIRONMENT=venv uv sync --frozen --python "$PYTHON_CMD" --quiet
+    source venv/bin/activate
+else
+    # No uv: plain pip, from requirements.txt (exported from uv.lock, so
+    # the versions are the same).
+    if [ ! -d "venv" ]; then
+        echo "📦 Creating Python virtual environment using $PYTHON_CMD..."
+        $PYTHON_CMD -m venv venv
+    fi
+    source venv/bin/activate
+    pip install -q --upgrade pip
+    pip install -q -r requirements.txt
+fi
 SIDECAR_VERSION="$(python -c 'import llm_sidecar; print(llm_sidecar.__version__)' 2>/dev/null || true)"
 if [ -z "$SIDECAR_VERSION" ]; then
     echo "❌ llm-sidecar failed to install. Check your network and re-run ./install.sh."
     exit 1
 fi
+touch venv/.deps-installed
 echo "✅ Python dependencies installed (llm-sidecar $SIDECAR_VERSION)."
 
 # Frontend
 echo "📦 Installing frontend dependencies..."
 cd frontend
-npm install --silent
+npm ci --silent
 echo "📦 Building frontend..."
 npm run build
 cd ..
@@ -85,7 +92,8 @@ else
     echo "🤖 Ollama is not installed. It lets Agora run councils on your own"
     echo "   machine — free, private, offline. You can mix Ollama models with"
     echo "   OpenRouter ones per-councillor."
-    read -p "   Install Ollama now? (y/N): " OLLAMA_ANS
+    OLLAMA_ANS=n
+    if [ -t 0 ]; then read -p "   Install Ollama now? (y/N): " OLLAMA_ANS; fi
     if [[ "$OLLAMA_ANS" =~ ^[Yy]$ ]]; then
         if [[ "$OSTYPE" == "darwin"* ]]; then
             if command -v brew >/dev/null 2>&1; then

@@ -49,7 +49,7 @@ class SettingsRow(Base):
     # `default_model` is the Balanced tier (kept under the legacy column name
     # so old code paths keep working). `default_model_fast` and
     # `default_model_powerful` are the two additional tier slots.
-    default_model = Column(Text, default="openai/gpt-4o")
+    default_model = Column(Text, default="auto")
     default_model_fast = Column(Text, nullable=True)
     default_model_powerful = Column(Text, nullable=True)
     created_at = Column(Text, server_default="CURRENT_TIMESTAMP")

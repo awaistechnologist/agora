@@ -5,6 +5,7 @@ Starts the FastAPI backend (which serves the frontend).
 """
 
 import os
+import socket
 import sys
 import subprocess
 import webbrowser
@@ -15,7 +16,16 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 load_dotenv(os.path.join(BASE_DIR, ".env"))
 
 HOST = os.getenv("AGORA_HOST", "127.0.0.1")
-PORT = int(os.getenv("AGORA_PORT", "8080"))
+# 3610 is Agora's port in the ports registry (my-specs/specs/ports.md).
+# Override with AGORA_PORT; the default must stay in step with the registry.
+PORT = int(os.getenv("AGORA_PORT", "3610"))
+
+
+def port_in_use(host: str, port: int) -> bool:
+    """True if something is already listening on host:port."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(0.5)
+        return s.connect_ex((host, port)) == 0
 
 
 def main():
@@ -45,6 +55,14 @@ def main():
         subprocess.check_call([sys.executable, "-m", "pip", "install", "-r",
                              os.path.join(BASE_DIR, "requirements.txt"), "-q"])
         import uvicorn
+
+    # Never pick another port silently, and never stop what holds this one.
+    if port_in_use(HOST, PORT):
+        print(f"❌ Port {PORT} is already in use, so Agora can't start.")
+        print(f"   If Agora is already running, open http://{HOST}:{PORT}.")
+        print(f"   Otherwise stop what holds it (lsof -iTCP:{PORT} -sTCP:LISTEN),")
+        print("   or set AGORA_PORT in .env to a port that is free.")
+        sys.exit(1)
 
     print(f"🚀 Starting Agora at http://{HOST}:{PORT}")
     print(f"   Press Ctrl+C to stop.\n")

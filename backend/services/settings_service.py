@@ -14,7 +14,10 @@ logger = logging.getLogger("agora.settings")
 # Derive a machine-stable encryption key from a fixed seed file
 _KEY_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), "data", ".agora_key")
 
-_FALLBACK_MODEL = "openai/gpt-4o"
+# "auto" lets llm-sidecar pick a model it has just verified is answering:
+# local when there is no OpenRouter key. Never a hard-coded cloud id, which
+# goes stale.
+_FALLBACK_MODEL = "auto"
 
 
 def _get_fernet() -> Fernet:

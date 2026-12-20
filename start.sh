@@ -20,10 +20,16 @@ if [ $? -ne 0 ]; then
     exit 1
 fi
 
-# Pick up new Python dependencies after a `git pull` (e.g. llm-sidecar in 0.4.0)
-if ! python3 -c "import llm_sidecar" 2>/dev/null; then
-    echo "📦 Installing new Python dependencies..."
-    pip install -q -r requirements.txt
+# Pick up new Python dependencies after a `git pull`: re-sync whenever the
+# lockfile is newer than the last install.
+if [ ! -f venv/.deps-installed ] || [ uv.lock -nt venv/.deps-installed ]; then
+    echo "📦 Installing updated Python dependencies..."
+    if command -v uv >/dev/null 2>&1; then
+        UV_PROJECT_ENVIRONMENT=venv uv sync --frozen --quiet
+    else
+        python3 -m pip install -q -r requirements.txt
+    fi
+    touch venv/.deps-installed
 fi
 
 # Always rebuild frontend to pick up any code changes
@@ -39,12 +45,5 @@ echo "    ║     Many voices. Better decisions.    ║"
 echo "    ╚═══════════════════════════════════════╝"
 echo ""
 
-# Check if port 8080 is busy and clear it
-if lsof -Pi :8080 -sTCP:LISTEN -t >/dev/null ; then
-    echo "⚠️  Port 8080 is currently in use. Stopping existing process to free up path for Agora..."
-    lsof -ti:8080 | xargs kill -9
-    sleep 1
-    echo "✅ Port 8080 freed."
-fi
-
+# run.py checks the port and refuses to start if it is taken.
 python run.py

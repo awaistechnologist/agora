@@ -18,7 +18,9 @@ from typing import AsyncGenerator, Optional
 logger = logging.getLogger("agora.engine")
 
 # Re-exported: backend services import these from here.
-from engine.llm import OLLAMA_HOST, OLLAMA_PREFIX, get_sidecar  # noqa: E402,F401
+from engine.llm import (  # noqa: E402,F401
+    OLLAMA_HOST, OLLAMA_PREFIX, TIER_ALIASES, get_sidecar, needs_openrouter_key, resolve_model,
+)
 
 
 @dataclass
@@ -119,9 +121,13 @@ class AgoraEngine:
         locally, `claude/*` / `claude-api/*` use the Claude providers when
         enabled in llm-sidecar, anything else goes to OpenRouter. The sidecar
         retries 429/503 with backoff before raising."""
+        # A tier alias goes to the sidecar as a tier, not a pinned id, so a
+        # model that fails is rotated out for another verified one.
+        tier = TIER_ALIASES.get((model or "").strip().lower())
         try:
             done = self._sidecar().complete(
-                user_message, system=system_prompt, model=model,
+                user_message, system=system_prompt,
+                model=None if tier else model, tier=tier,
                 max_tokens=max_tokens, temperature=0.7, operation="agora",
             )
         except Exception as e:
@@ -180,7 +186,7 @@ class AgoraEngine:
         statement: str,
         councillors: list[dict],
         council_name: str,
-        default_models: dict | str = "openai/gpt-4o",
+        default_models: dict | str = "auto",
         coordinator_instructions: str = "",
         web_search_enabled: bool = False,
         web_search_provider: str = "openrouter",
@@ -200,15 +206,20 @@ class AgoraEngine:
         if isinstance(default_models, str):
             tier_models = {"fast": default_models, "balanced": default_models, "powerful": default_models}
         else:
-            balanced = default_models.get("balanced") or "openai/gpt-4o"
+            balanced = default_models.get("balanced") or "auto"
             tier_models = {
                 "fast": default_models.get("fast") or balanced,
                 "balanced": balanced,
                 "powerful": default_models.get("powerful") or balanced,
             }
 
+        _resolved: dict[str, str] = {}
+
         def resolve_tier(tier: str | None) -> str:
-            return tier_models.get(tier or "balanced", tier_models["balanced"])
+            name = tier_models.get(tier or "balanced", tier_models["balanced"])
+            if name not in _resolved:
+                _resolved[name] = resolve_model(name, self.api_key or None)
+            return _resolved[name]
 
         # Legacy alias for any code below that still references default_model
         default_model = tier_models["balanced"]
@@ -280,10 +291,10 @@ class AgoraEngine:
             ))
 
             # Precedence: explicit model_override > tier-resolved model > balanced default
-            model = c.get("model_override") or resolve_tier(c.get("model_tier"))
+            model = (resolve_model(c["model_override"], self.api_key or None) if c.get("model_override") else resolve_tier(c.get("model_tier")))
 
             # Apply :online suffix only for OpenRouter models — Ollama has no online routing.
-            if web_search_enabled and use_online_model_suffix and not model.startswith(OLLAMA_PREFIX):
+            if web_search_enabled and use_online_model_suffix and needs_openrouter_key(model):
                 if not model.endswith(":online") and not model.endswith(":free"):
                     model = model + ":online"
 
@@ -387,7 +398,7 @@ class AgoraEngine:
             coordinator_model = resolve_tier(coordinator_model_tier)
 
             # Apply :online suffix only for OpenRouter models — Ollama has no online routing.
-            if web_search_enabled and use_online_model_suffix and not coordinator_model.startswith(OLLAMA_PREFIX):
+            if web_search_enabled and use_online_model_suffix and needs_openrouter_key(coordinator_model):
                 if not coordinator_model.endswith(":online") and not coordinator_model.endswith(":free"):
                     coordinator_model = coordinator_model + ":online"
 
@@ -485,6 +496,7 @@ class AgoraEngine:
         {'type': 'token', 'text': str} per delta and finally
         {'type': 'usage', 'data': {...}} when the provider reports usage.
         The sidecar retries 429/503 itself, but only before the first token."""
+        model = await asyncio.to_thread(resolve_model, model, self.api_key or None)
         try:
             async for event in self._sidecar().stream(
                 user_message, system=system_prompt, model=model,
@@ -503,7 +515,7 @@ class AgoraEngine:
         statement: str,
         councillors: list[dict],
         council_name: str,
-        default_models: dict | str = "openai/gpt-4o",
+        default_models: dict | str = "auto",
         coordinator_instructions: str = "",
         web_search_enabled: bool = False,
         web_search_provider: str = "openrouter",
@@ -525,15 +537,25 @@ class AgoraEngine:
         if isinstance(default_models, str):
             tier_models = {"fast": default_models, "balanced": default_models, "powerful": default_models}
         else:
-            balanced = default_models.get("balanced") or "openai/gpt-4o"
+            balanced = default_models.get("balanced") or "auto"
             tier_models = {
                 "fast": default_models.get("fast") or balanced,
                 "balanced": balanced,
                 "powerful": default_models.get("powerful") or balanced,
             }
 
+        # Resolve "auto"/tier aliases once, off the event loop: picking may
+        # pretest models, which must not stall the other councillors' streams.
+        for _t, _name in list(tier_models.items()):
+            tier_models[_t] = await asyncio.to_thread(resolve_model, _name, self.api_key or None)
+
+        _resolved: dict[str, str] = {}
+
         def resolve_tier(tier: str | None) -> str:
-            return tier_models.get(tier or "balanced", tier_models["balanced"])
+            name = tier_models.get(tier or "balanced", tier_models["balanced"])
+            if name not in _resolved:
+                _resolved[name] = resolve_model(name, self.api_key or None)
+            return _resolved[name]
 
         total_usage = UsageData()
         current_date = datetime.now().strftime("%Y-%m-%d")
@@ -603,8 +625,8 @@ class AgoraEngine:
 
         async def run_one(c: dict, rnd: int, user_message: str):
             try:
-                model = c.get("model_override") or resolve_tier(c.get("model_tier"))
-                if web_search_enabled and use_online_model_suffix and not model.startswith(OLLAMA_PREFIX):
+                model = (resolve_model(c["model_override"], self.api_key or None) if c.get("model_override") else resolve_tier(c.get("model_tier")))
+                if web_search_enabled and use_online_model_suffix and needs_openrouter_key(model):
                     if not model.endswith(":online") and not model.endswith(":free"):
                         model = model + ":online"
 
@@ -655,7 +677,7 @@ class AgoraEngine:
                     "councillor_role": c.get("expertise_area", ""),
                     "response_text": f"Unable to respond: {str(e)[:120]}",
                     "stance": "mixed",
-                    "model_used": c.get("model_override") or resolve_tier(c.get("model_tier")),
+                    "model_used": (resolve_model(c["model_override"], self.api_key or None) if c.get("model_override") else resolve_tier(c.get("model_tier"))),
                     "cost_usd": 0,
                     "error": True,
                     "round": rnd,
@@ -735,7 +757,7 @@ class AgoraEngine:
         synthesis_message += "Please synthesise these perspectives into a clear, balanced verdict."
 
         coordinator_model = resolve_tier(coordinator_model_tier)
-        if web_search_enabled and use_online_model_suffix and not coordinator_model.startswith(OLLAMA_PREFIX):
+        if web_search_enabled and use_online_model_suffix and needs_openrouter_key(coordinator_model):
             if not coordinator_model.endswith(":online") and not coordinator_model.endswith(":free"):
                 coordinator_model = coordinator_model + ":online"
 

@@ -139,9 +139,9 @@ function AssignPills({ modelId, settings, onAssign, savingTier }) {
 export default function Settings() {
     const [settings, setSettings] = useState({
         openrouter_key_set: false, openrouter_key_preview: '',
-        default_model_fast: 'openai/gpt-4o',
-        default_model_balanced: 'openai/gpt-4o',
-        default_model_powerful: 'openai/gpt-4o',
+        default_model_fast: 'auto',
+        default_model_balanced: 'auto',
+        default_model_powerful: 'auto',
     })
     const [apiKey, setApiKey] = useState('')
     const [showKey, setShowKey] = useState(false)
