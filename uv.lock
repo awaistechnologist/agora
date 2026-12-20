@@ -3,12 +3,12 @@ revision = 5
 requires-python = ">=3.12"
 resolution-markers = [
     "python_full_version >= '3.15' and platform_python_implementation != 'PyPy'",
-    "python_full_version == '3.14.*' and platform_python_implementation != 'PyPy'",
-    "python_full_version < '3.14' and platform_python_implementation != 'PyPy'",
     "python_full_version >= '3.15' and platform_python_implementation == 'PyPy' and sys_platform == 'win32'",
     "python_full_version >= '3.15' and platform_python_implementation == 'PyPy' and sys_platform != 'win32'",
+    "python_full_version == '3.14.*' and platform_python_implementation != 'PyPy'",
     "python_full_version == '3.14.*' and platform_python_implementation == 'PyPy' and sys_platform == 'win32'",
     "python_full_version == '3.14.*' and platform_python_implementation == 'PyPy' and sys_platform != 'win32'",
+    "python_full_version < '3.14' and platform_python_implementation != 'PyPy'",
     "python_full_version < '3.14' and platform_python_implementation == 'PyPy' and sys_platform == 'win32'",
     "python_full_version < '3.14' and platform_python_implementation == 'PyPy' and sys_platform != 'win32'",
 ]
@@ -42,7 +42,7 @@ requires-dist = [
     { name = "cryptography" },
     { name = "fastapi" },
     { name = "httpx", specifier = ">=0.28.0" },
-    { name = "llm-sidecar", specifier = ">=0.15.0,<0.16" },
+    { name = "llm-sidecar", specifier = ">=0.16.0,<0.17" },
     { name = "mcp", specifier = ">=1.0.0" },
     { name = "pydantic" },
     { name = "python-dotenv" },
@@ -528,7 +528,7 @@ wheels = [
 
 [[package]]
 name = "llm-sidecar"
-version = "0.15.0"
+version = "0.16.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "ddgs" },
@@ -538,9 +538,9 @@ dependencies = [
     { name = "pydantic" },
     { name = "uvicorn", extra = ["standard"] },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/7f/4f/c93a1a49aad4db84984aab276c2023afa3dbecd9eb38147d209d931083f8/llm_sidecar-0.15.0.tar.gz", hash = "sha256:ff6cefbfa0d6c66e90ae37b42c2705a7d4ce5db06c53cab14cf49227bb1d4c43", size = 442139, upload-time = "2026-12-19T23:20:25.458Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/58/d2/3e8d76be5f96f58bbe1583a540768975484c823434c51e29b08eeac731e4/llm_sidecar-0.16.0.tar.gz", hash = "sha256:fc37a96b8981181f521bfd0bcd1c68b09f06d383254e9f716d422c4d10c4b146", size = 454863, upload-time = "2026-12-20T19:00:03.259Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/0c/b3/bee42178cdacce9d4ce73684e7eb61e08d693d0fb4c68d96da08ef976034/llm_sidecar-0.15.0-py3-none-any.whl", hash = "sha256:26addff46bba2b955739d84cee51797795fbd5b7059ae438c4ca2b31df580662", size = 343649, upload-time = "2026-12-19T23:20:23.929Z" },
+    { url = "https://files.pythonhosted.org/packages/9c/f5/64510fb08668d751e4a295f3260f6f48fbb2a325f9687d282c67ce385a89/llm_sidecar-0.16.0-py3-none-any.whl", hash = "sha256:55e4826c887d83c84f7a5fd5c1943efbd1971d7c22ae9482e7353220efc54ecd", size = 352218, upload-time = "2026-12-20T19:00:01.77Z" },
 ]
 
 [[package]]

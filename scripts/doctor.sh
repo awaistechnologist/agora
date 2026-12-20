@@ -27,7 +27,7 @@ if [ -x "$PY" ] && v=$("$PY" -c 'import llm_sidecar; print(llm_sidecar.__version
     if "$PY" - "$v" <<'EOF'
 import sys
 major, minor = (int(x) for x in sys.argv[1].split(".")[:2])
-sys.exit(0 if (major, minor) == (0, 15) else 1)
+sys.exit(0 if (major, minor) == (0, 16) else 1)
 EOF
     then ok "llm-sidecar $v (wants $want)"
     else bad "llm-sidecar $v, but pyproject.toml wants $want" "make setup"

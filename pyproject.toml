@@ -10,7 +10,7 @@ license = { text = "MIT" }
 dependencies = [
     # Every model call, web search and claim check goes through llm-sidecar,
     # used in-process as a library (see engine/llm.py).
-    "llm-sidecar>=0.15.0,<0.16",
+    "llm-sidecar>=0.16.0,<0.17",
     "fastapi",
     "uvicorn[standard]",
     "sqlalchemy",

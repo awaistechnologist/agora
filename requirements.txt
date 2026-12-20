@@ -21,7 +21,7 @@ httpx2-jsfetch==1.0 ; sys_platform == 'emscripten'
 idna==3.22
 jsonschema==4.26.0
 jsonschema-specifications==2025.9.1
-llm-sidecar==0.15.0
+llm-sidecar==0.16.0
 lxml==6.2.1
 mcp==2.4.0
 mcp-types==2.4.0

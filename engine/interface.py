@@ -19,7 +19,7 @@ logger = logging.getLogger("agora.engine")
 
 # Re-exported: backend services import these from here.
 from engine.llm import (  # noqa: E402,F401
-    OLLAMA_HOST, OLLAMA_PREFIX, TIER_ALIASES, get_sidecar, needs_openrouter_key, resolve_model,
+    OLLAMA_HOST, OLLAMA_PREFIX, TIER_ALIASES, get_sidecar, needs_openrouter_key, resolve_model, route,
 )
 
 
@@ -121,13 +121,9 @@ class AgoraEngine:
         locally, `claude/*` / `claude-api/*` use the Claude providers when
         enabled in llm-sidecar, anything else goes to OpenRouter. The sidecar
         retries 429/503 with backoff before raising."""
-        # A tier alias goes to the sidecar as a tier, not a pinned id, so a
-        # model that fails is rotated out for another verified one.
-        tier = TIER_ALIASES.get((model or "").strip().lower())
         try:
             done = self._sidecar().complete(
-                user_message, system=system_prompt,
-                model=None if tier else model, tier=tier,
+                user_message, system=system_prompt, **route(model),
                 max_tokens=max_tokens, temperature=0.7, operation="agora",
             )
         except Exception as e:

@@ -24,6 +24,16 @@ function TierBadge({ tier }) {
 
 // Three named slots. DB stores 'fast' / 'balanced' / 'powerful' as opaque
 // slot ids; the user just sees Default 1 / 2 / 3.
+// Names that ask llm-sidecar for a job instead of a specific model.
+const JOBS = [
+    { id: 'auto', name: 'Auto', note: 'llm-sidecar picks a working model' },
+    { id: 'local', name: 'Local', note: 'a general model on this Mac' },
+    { id: 'local-alt', name: 'Local (second opinion)', note: 'a different model on this Mac' },
+    { id: 'free', name: 'Free cloud', note: 'a free OpenRouter model' },
+    { id: 'cheap', name: 'Cheap cloud', note: 'a low-cost OpenRouter model' },
+    { id: 'best', name: 'Best cloud', note: 'a top paid OpenRouter model' },
+]
+
 const SLOTS = [
     { key: 'fast', label: '1' },
     { key: 'balanced', label: '2' },
@@ -451,7 +461,8 @@ export default function Settings() {
                     {SLOTS.map(s => {
                         const id = settings[`default_model_${s.key}`]
                         const m = models.find(x => x.id === id)
-                        const label = m ? m.name : (id || '—')
+                        const job = JOBS.find(x => x.id === id)
+                        const label = m ? m.name : job ? job.name : (id || '—')
                         return (
                             <div
                                 key={s.key}
@@ -475,6 +486,24 @@ export default function Settings() {
                             </div>
                         )
                     })}
+                </div>
+
+                {/* Jobs: let llm-sidecar choose */}
+                <div style={{ marginBottom: '20px' }}>
+                    <div style={{ fontSize: '11px', fontWeight: 700, color: 'var(--color-text-muted)', textTransform: 'uppercase', letterSpacing: '0.05em', marginBottom: '8px' }}>
+                        Let llm-sidecar choose
+                    </div>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                        {JOBS.map(j => (
+                            <div key={j.id} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', padding: '6px 10px', borderRadius: '8px', background: 'var(--color-bg-base)' }}>
+                                <div style={{ minWidth: 0 }}>
+                                    <span style={{ fontSize: '13px', fontWeight: 500 }}>{j.name}</span>
+                                    <span style={{ fontSize: '12px', color: 'var(--color-text-muted)', marginLeft: '8px' }}>{j.note}</span>
+                                </div>
+                                <AssignPills modelId={j.id} settings={settings} onAssign={tier => assignToSlot(tier, j.id)} savingTier={savingTier} />
+                            </div>
+                        ))}
+                    </div>
                 </div>
 
                 {models.length > 0 ? (
