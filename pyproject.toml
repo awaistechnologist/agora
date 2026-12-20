@@ -2,7 +2,7 @@
 # requirements.txt is exported from it (`make lock`) for installs without uv.
 [project]
 name = "agora"
-version = "0.5.0"
+version = "0.6.0"
 description = "Many voices. Better decisions. A council of AI personas that deliberates on a statement."
 readme = "README.md"
 requires-python = ">=3.12"
