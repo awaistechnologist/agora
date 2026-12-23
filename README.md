@@ -98,6 +98,8 @@ Every model call, web search and claim check goes through llm-sidecar, used in-p
 
     Councillors can also be pinned to a model, e.g. `claude/sonnet` or `ollama/llama3.2`.
 -   **Auto-pick** uses llm-sidecar's picker to find three working models in the chosen budget.
+-   **When a model fails.** A councillor that errors, returns a blank answer or runs out of time is shown as "No answer" with the reason, and is left out of the verdict, which says who was missing. If nobody answers there is no verdict. The limits are `AGORA_MAX_TOKENS`, `AGORA_MODEL_TIMEOUT` and `AGORA_LOCAL_MODEL_TIMEOUT` in `.env.example`.
+-   **Withdrawn models.** If OpenRouter drops one of your three default models, Agora uses a replacement for that run and tells you. A model pinned to a councillor is never replaced.
 -   **One exception:** `backend/services/model_service.py` reads OpenRouter's public model catalogue (names and prices) for the Settings model browser, and checks a pasted key. It makes no model calls.
 
 ## Project Structure
@@ -120,6 +122,7 @@ Agora can run as a **local MCP server**, letting any MCP-compatible AI app call 
 |------|-------------|
 | `list_councils` | List all active councils |
 | `get_council_details` | Get councillors and metadata for a specific council |
+| `create_council` | Create a new council with its councillors |
 | `run_deliberation` | Submit a statement and receive the full verdict (optional `rounds` for a multi-round debate) |
 | `verify_claims` | Fact-check claims against fresh web evidence |
 | `search_web` | Free web search (news + web) |

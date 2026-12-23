@@ -109,6 +109,9 @@ class SessionRow(Base):
     duration_seconds = Column(Float, nullable=True)
     model_summary = Column(Text, nullable=True)
     rounds = Column(Integer, default=1)
+    # JSON list of {councillor_id, councillor, model, round, reason}: who did
+    # not answer. NULL = nobody failed (or a session from before 0.7).
+    failures = Column(Text, nullable=True)
     created_at = Column(Text, default=lambda: datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"))
     completed_at = Column(Text, nullable=True)
     council = relationship("CouncilRow")
@@ -155,6 +158,7 @@ class CachedModelRow(Base):
 # migration script to forget.
 _ADDED_COLUMNS = [
     ("sessions", "rounds", "INTEGER DEFAULT 1"),
+    ("sessions", "failures", "TEXT"),
     ("responses", "round_number", "INTEGER DEFAULT 1"),
 ]
 

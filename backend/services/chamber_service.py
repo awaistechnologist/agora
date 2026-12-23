@@ -2,6 +2,7 @@
 Chamber service — orchestrates deliberations via the engine.
 """
 
+import asyncio
 import os
 import uuid
 import time
@@ -13,7 +14,7 @@ from sqlalchemy.orm import Session
 from backend.database import SessionRow, ResponseRow, CouncilRow, CouncillorRow
 from backend.services import settings_service
 from engine.interface import AgoraEngine
-from engine.llm import needs_openrouter_key
+from engine.llm import needs_openrouter_key, replace_withdrawn
 
 logger = logging.getLogger("agora.chamber")
 
@@ -23,137 +24,15 @@ def _is_openrouter(model: str | None) -> bool:
 
 
 def submit_statement(db: Session, council_id: str, statement: str, bypass_pre_check: bool = False) -> list[dict]:
-    """
-    Run a deliberation: submit a statement to a council and get responses.
-    Returns a list of events (synchronous for now, SSE wraps this).
-    """
-    # Validate council exists and is active
-    council = db.query(CouncilRow).filter(CouncilRow.id == council_id).first()
-    if not council:
-        return [{"type": "error", "data": {"message": "Council not found."}}]
-    if not council.is_active:
-        return [{"type": "error", "data": {"message": "This council is currently inactive."}}]
-
-    # Get the three tier models (Fast / Balanced / Powerful)
-    tier_models = settings_service.get_models_by_tier(db)
-
-    # An OpenRouter API key is only required if this deliberation will hit
-    # OpenRouter at all. If every model that could be used (the three slots
-    # plus any per-councillor explicit override) is an `ollama/*` id, we can
-    # run entirely locally without a key.
-    needs_openrouter = any(_is_openrouter(m) for m in tier_models.values())
-    if not needs_openrouter:
-        # Check councillor-specific overrides too
-        overrides = [c.model_override for c in db.query(CouncillorRow).filter(CouncillorRow.council_id == council_id).all()]
-        needs_openrouter = any(o and _is_openrouter(o) for o in overrides)
-    api_key = settings_service.get_api_key(db) if needs_openrouter else None
-    if needs_openrouter and not api_key:
-        return [{"type": "error", "data": {"message": "Please add your OpenRouter API key in Settings before running a deliberation. (Or assign Ollama models to all three tiers to run fully local.)"}}]
-
-    # Create session
-    session_id = str(uuid.uuid4())
-    session = SessionRow(
-        id=session_id,
-        council_id=council_id,
-        statement=statement,
-        status="in_progress",
-    )
-    db.add(session)
-    db.commit()
-
-    # Prepare councillor data
-    councillors = (
-        db.query(CouncillorRow)
-        .filter(CouncillorRow.council_id == council_id)
-        .order_by(CouncillorRow.sort_order)
-        .all()
-    )
-    councillor_data = [
-        {
-            "id": c.id,
-            "name": c.name,
-            "role_description": c.role_description,
-            "expertise_area": c.expertise_area or "",
-            "perspective": c.perspective or "neutral",
-            "instructions": c.instructions,
-            "model_tier": c.model_tier,
-            "model_override": c.model_override,
-        }
-        for c in councillors
-    ]
-
-    # Run engine
-    start_time = time.time()
-    if api_key:
-        os.environ["OPENROUTER_API_KEY"] = api_key
-    engine = AgoraEngine()
-
-    try:
-        events = engine.run_deliberation(
-            statement=statement,
-            councillors=councillor_data,
-            council_name=council.name,
-            default_models=tier_models,
-            coordinator_instructions=council.coordinator_instructions or "",
-
-            web_search_enabled=council.web_search_enabled or False,
-            web_search_provider=council.web_search_provider or "openrouter",
-            bypass_pre_check=bypass_pre_check,
-            pre_check_enabled=council.pre_check_enabled if council.pre_check_enabled is not None else True,
-            coordinator_model_tier=council.coordinator_model_tier,
-        )
-    except Exception as e:
-        session.status = "error"
-        db.commit()
-        return [{"type": "error", "data": {"message": f"Deliberation failed: {str(e)[:200]}"}}]
-
-    duration = time.time() - start_time
-
-    # Process events and store responses
-    total_cost = 0.0
-    total_tokens = 0
-    model_summary = ""
-
-    for event in events:
-        if event.type == "councillor_response" and not event.data.get("error"):
-            # Store response in DB
-            resp = ResponseRow(
-                id=str(uuid.uuid4()),
-                session_id=session_id,
-                councillor_id=event.data["councillor_id"],
-                response_text=event.data.get("response_text", ""),
-                stance=event.data.get("stance", "mixed"),
-                model_used=event.data.get("model_used", ""),
-                prompt_tokens=event.data.get("prompt_tokens", 0),
-                completion_tokens=event.data.get("completion_tokens", 0),
-                total_tokens=event.data.get("total_tokens", 0),
-                cost_usd=event.data.get("cost_usd", 0.0),
-                sort_order=len(db.query(ResponseRow).filter(ResponseRow.session_id == session_id).all()),
-            )
-            db.add(resp)
-
-        elif event.type == "verdict":
-            session.verdict = event.data.get("verdict_text", "")
-            session.confidence = event.data.get("confidence", "medium")
-            total_cost = event.data.get("total_cost_usd", 0.0)
-            total_tokens = event.data.get("total_tokens", 0)
-            model_summary = event.data.get("model_summary", "")
-
-        elif event.type == "complete":
-            total_cost = event.data.get("total_cost_usd", total_cost)
-            total_tokens = event.data.get("total_tokens", total_tokens)
-
-    # Update session
-    session.status = "completed"
-    session.total_cost_usd = total_cost
-    session.total_tokens = total_tokens
-    session.duration_seconds = round(duration, 2)
-    session.model_summary = model_summary
-    session.completed_at = datetime.utcnow().isoformat()
-    db.commit()
-
-    # Return events as dicts for SSE serialization
-    return [{"type": e.type, "data": e.data} for e in events]
+    """Run a whole deliberation and return its events (token events left out).
+    Blocking: call it from a thread with no running event loop."""
+    async def collect():
+        return [
+            ev async for ev in submit_statement_streaming(
+                db, council_id, statement, bypass_pre_check=bypass_pre_check)
+            if not ev["type"].endswith("_token")
+        ]
+    return asyncio.run(collect())
 
 
 async def submit_statement_streaming(
@@ -168,8 +47,7 @@ async def submit_statement_streaming(
 ):
     """Async generator. Streams events from the engine to the API layer (and
     out to the user) as they happen, while persisting completed councillor
-    responses + the final verdict to the database. Mirrors the sync
-    `submit_statement` flow but emits events live."""
+    responses, failures and the final verdict to the database."""
     council = db.query(CouncilRow).filter(CouncilRow.id == council_id).first()
     if not council:
         yield {"type": "error", "data": {"message": "Council not found."}}
@@ -197,6 +75,17 @@ async def submit_statement_streaming(
     if needs_openrouter and not api_key:
         yield {"type": "error", "data": {"message": "Please add your OpenRouter API key in Settings before running a deliberation. (Or assign Ollama models to all three tiers to run fully local.)"}}
         return
+
+    # A default model that OpenRouter has withdrawn would fail every call.
+    try:
+        tier_models, notices = await asyncio.wait_for(
+            asyncio.to_thread(replace_withdrawn, tier_models, api_key), 120)
+    except Exception as e:
+        logger.error(f"Could not check the default models: {type(e).__name__}: {e}")
+        notices = []
+    for message in notices:
+        logger.warning(message)
+        yield {"type": "notice", "data": {"message": message}}
 
     session_id = str(uuid.uuid4())
     session = SessionRow(
@@ -239,6 +128,7 @@ async def submit_statement_streaming(
     model_summary = ""
     sort_idx = 0
     saw_error = False
+    failures: list[dict] = []
 
     try:
         # Force-on always uses 'local' (DuckDuckGo) so it works with any
@@ -281,6 +171,16 @@ async def submit_statement_streaming(
                 )
                 sort_idx += 1
                 db.add(resp)
+                db.commit()
+            elif etype == "councillor_response":
+                failures.append({
+                    "councillor_id": data["councillor_id"],
+                    "councillor": data["councillor_name"],
+                    "model": data.get("model_used", ""),
+                    "round": data.get("round", 1),
+                    "reason": data.get("error_reason", ""),
+                })
+                session.failures = json.dumps(failures)
                 db.commit()
             elif etype == "verdict":
                 session.verdict = data.get("verdict_text", "")
@@ -387,6 +287,7 @@ def get_session_detail(db: Session, session_id: str) -> dict | None:
         "duration_seconds": session.duration_seconds,
         "model_summary": session.model_summary,
         "rounds": session.rounds or 1,
+        "failed": json.loads(session.failures) if session.failures else [],
         "created_at": session.created_at,
         "completed_at": session.completed_at,
         "responses": response_list,

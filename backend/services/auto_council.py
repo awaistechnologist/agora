@@ -24,7 +24,7 @@ from sqlalchemy.orm import Session
 
 from backend.database import CouncilRow
 from backend.services import settings_service, model_picker
-from engine.interface import AgoraEngine
+from engine.interface import AgoraEngine, VERDICT_MAX_TOKENS
 from llm_sidecar.client import UpstreamError
 
 logger = logging.getLogger("agora.auto_council")
@@ -212,9 +212,9 @@ def design_for_statement(db: Session, statement: str, budget: str = "free") -> d
         try:
             # Architect output for a NEW council can easily exceed 2k tokens
             # (5 councillor instructions × ~150 words each + coordinator
-            # instructions). Bumped to 4500 to leave a comfortable margin.
+            # instructions), and a thinking model spends from the same limit.
             content, usage = engine._call_llm(
-                architect_model, system_prompt, user_message, max_tokens=4500
+                architect_model, system_prompt, user_message, max_tokens=VERDICT_MAX_TOKENS
             )
             break  # success — fall through to JSON parse
         except (httpx.HTTPStatusError, UpstreamError) as e:
