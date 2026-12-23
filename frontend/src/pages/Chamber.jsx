@@ -71,6 +71,7 @@ export default function Chamber() {
     const [responses, setResponses] = useState([])
     const [verdict, setVerdict] = useState(null)
     const [error, setError] = useState('')
+    const [notices, setNotices] = useState([])
     const [loadedSession, setLoadedSession] = useState(null)
     const [preCheckData, setPreCheckData] = useState(null)
     // Auto-pick mode state
@@ -101,7 +102,7 @@ export default function Chamber() {
                 setStatement(data.statement || '')
                 setSelectedCouncil(data.council_id || '')
                 // Map stored responses to the same shape the live submit uses
-                setResponses((data.responses || []).map(r => ({
+                const answered = (data.responses || []).map(r => ({
                     councillor_id: r.councillor_id,
                     round: r.round_number || 1,
                     councillor_name: r.councillor_name,
@@ -111,7 +112,16 @@ export default function Chamber() {
                     model_used: r.model_used,
                     total_tokens: r.total_tokens,
                     cost_usd: r.cost_usd,
-                })))
+                }))
+                const failed = (data.failed || []).map(f => ({
+                    councillor_id: f.councillor_id,
+                    round: f.round || 1,
+                    councillor_name: f.councillor,
+                    response_text: `Unable to respond: ${f.reason}`,
+                    model_used: f.model,
+                    error: true,
+                }))
+                setResponses([...answered, ...failed].sort((a, b) => a.round - b.round))
                 if (data.verdict) {
                     setVerdict({
                         verdict_text: data.verdict,
@@ -168,11 +178,11 @@ export default function Chamber() {
             ))
         } else if (t === 'councillor_response') {
             // Final councillor data — merge with any token-built text we already have.
-            setResponses(prev => prev.map(r =>
-                sameSlot(r, d)
-                    ? { ...r, ...d, round: d.round || 1, streaming: false }
-                    : r
-            ))
+            // A councillor that failed before starting has no card yet: add one.
+            const done = { ...d, round: d.round || 1, streaming: false }
+            setResponses(prev => prev.some(r => sameSlot(r, d))
+                ? prev.map(r => sameSlot(r, d) ? { ...r, ...done } : r)
+                : [...prev, done])
         } else if (t === 'verdict_start') {
             setVerdict({ verdict_text: '', streaming: true, model_used: d.model_used })
             scrollToBottom()
@@ -188,6 +198,8 @@ export default function Chamber() {
         } else if (t === 'pre_check') {
             setPreCheckData(d)
             scrollToBottom()
+        } else if (t === 'notice') {
+            setNotices(prev => [...prev, d.message])
         } else if (t === 'error') {
             setError(d.message || 'Something went wrong.')
         }
@@ -205,6 +217,7 @@ export default function Chamber() {
         setResponses([])
         setVerdict(null)
         setError('')
+        setNotices([])
         setPreCheckData(null)
 
         try {
@@ -564,6 +577,17 @@ export default function Chamber() {
                 </div>
             )}
 
+            {/* Notices: the run went ahead, but not quite as configured */}
+            {notices.map((n, i) => (
+                <div key={i} className="animate-fade-in" style={{
+                    borderRadius: '10px', padding: '14px 18px', marginBottom: '16px',
+                    fontSize: '13px', color: '#92400E',
+                    background: '#FFFBEB', border: '1px solid rgba(245,166,35,0.3)',
+                }}>
+                    {n}
+                </div>
+            ))}
+
             {/* Results */}
             <div ref={containerRef} style={{ display: 'flex', flexDirection: 'column', gap: '16px', paddingBottom: '40px' }}>
 
@@ -714,6 +738,14 @@ export default function Chamber() {
                                         </span>
                                         thinking
                                     </span>
+                                ) : d.error ? (
+                                    <span style={{
+                                        padding: '4px 12px', fontSize: '11px', fontWeight: 600,
+                                        borderRadius: '20px', background: '#FEF2F2', color: '#DC2626',
+                                        border: '1px solid rgba(229,72,77,0.2)', whiteSpace: 'nowrap',
+                                    }}>
+                                        No answer
+                                    </span>
                                 ) : (
                                     <span style={{
                                         padding: '4px 12px', fontSize: '11px', fontWeight: 600,
@@ -804,6 +836,17 @@ export default function Chamber() {
                                 </span>
                             )}
                         </div>
+
+                        {/* Who the verdict was reached without */}
+                        {!verdict.streaming && responses.some(r => r.error) && (
+                            <p style={{ padding: '14px 22px 0', fontSize: '13px', color: '#DC2626' }}>
+                                Reached without {[...new Set(responses.filter(r => r.error).map(r =>
+                                    responses.some(x => (x.round || 1) > 1)
+                                        ? `${r.councillor_name} (round ${r.round || 1})`
+                                        : r.councillor_name
+                                ))].join(', ')}, who did not answer.
+                            </p>
+                        )}
 
                         {/* Verdict body */}
                         <div style={{ padding: '22px' }}>

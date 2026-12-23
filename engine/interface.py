@@ -13,13 +13,13 @@ import asyncio
 import logging
 from datetime import datetime
 from dataclasses import asdict, dataclass, field
-from typing import AsyncGenerator, Optional
+from typing import AsyncGenerator
 
 logger = logging.getLogger("agora.engine")
 
 # Re-exported: backend services import these from here.
 from engine.llm import (  # noqa: E402,F401
-    OLLAMA_HOST, OLLAMA_PREFIX, TIER_ALIASES, get_sidecar, needs_openrouter_key, resolve_model, route,
+    OLLAMA_HOST, OLLAMA_PREFIX, TIER_ALIASES, get_sidecar, needs_openrouter_key, is_local, resolve_model, route,
 )
 
 
@@ -44,6 +44,47 @@ def _usage(u) -> "UsageData":
 
 
 MAX_ROUNDS = 10
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        value = int(os.getenv(name, "") or default)
+    except ValueError:
+        logger.warning(f"{name} is not a whole number; using {default}")
+        return default
+    return value if value > 0 else default
+
+
+# The cap on one answer, thinking included. Prompts ask for 150-250 words, so
+# this only has to be big enough that a thinking model can think AND answer:
+# at 1,000 many spent it all on thinking and returned nothing.
+MAX_TOKENS = _env_int("AGORA_MAX_TOKENS", 8000)
+VERDICT_MAX_TOKENS = MAX_TOKENS + 4000
+
+# The most one answer may take, in seconds, retries included. Local models
+# get longer because a council's calls queue for the same machine.
+MODEL_TIMEOUT = _env_int("AGORA_MODEL_TIMEOUT", 300)
+LOCAL_MODEL_TIMEOUT = _env_int("AGORA_LOCAL_MODEL_TIMEOUT", 900)
+
+
+def _time_limit(model: str) -> int:
+    return LOCAL_MODEL_TIMEOUT if is_local(model) else MODEL_TIMEOUT
+
+
+class NoAnswer(Exception):
+    """The model finished without saying anything."""
+
+
+def _failure_reason(e: Exception, model: str, limit: int | None = None) -> str:
+    """Why a call failed, in words a person can act on."""
+    if isinstance(e, TimeoutError):
+        return f"No complete answer within {limit or _time_limit(model)} seconds."
+    status = getattr(getattr(e, "response", None), "status_code", None) or getattr(e, "status", None)
+    if status == 404:
+        return f"{model} was not found; it may have been withdrawn. Pick another model."
+    if status == 429:
+        return f"{model} is rate-limited right now."
+    return (str(e).split("\n")[0] or type(e).__name__)[:200]
 
 
 def _round_prompt(statement: str, c: dict, rnd: int, rounds: int, previous: list[dict]) -> str:
@@ -82,24 +123,6 @@ def _round_prompt(statement: str, c: dict, rnd: int, rounds: int, previous: list
 
 
 @dataclass
-class CouncillorResult:
-    councillor_id: str
-    councillor_name: str
-    councillor_role: str
-    response_text: str
-    stance: str = "neutral"
-    model_used: str = ""
-    usage: UsageData = field(default_factory=UsageData)
-
-
-@dataclass
-class VerdictResult:
-    text: str
-    confidence: str = "medium"
-    usage: UsageData = field(default_factory=UsageData)
-
-
-@dataclass
 class SessionEvent:
     type: str  # councillor_start, councillor_response, verdict, error, complete
     data: dict = field(default_factory=dict)
@@ -116,7 +139,7 @@ class AgoraEngine:
     def _sidecar(self):
         return get_sidecar(self.api_key or None)
 
-    def _call_llm(self, model: str, system_prompt: str, user_message: str, max_tokens: int = 1000) -> tuple[str, UsageData]:
+    def _call_llm(self, model: str, system_prompt: str, user_message: str, max_tokens: int = MAX_TOKENS) -> tuple[str, UsageData]:
         """One blocking completion through llm-sidecar. `ollama/*` ids run
         locally, `claude/*` / `claude-api/*` use the Claude providers when
         enabled in llm-sidecar, anything else goes to OpenRouter. The sidecar
@@ -177,293 +200,17 @@ class AgoraEngine:
             return {"result": {"status": "proceed"}, "usage": UsageData()}
 
 
-    def run_deliberation(
-        self,
-        statement: str,
-        councillors: list[dict],
-        council_name: str,
-        default_models: dict | str = "auto",
-        coordinator_instructions: str = "",
-        web_search_enabled: bool = False,
-        web_search_provider: str = "openrouter",
-        bypass_pre_check: bool = False,
-        pre_check_enabled: bool = True,
-        coordinator_model_tier: str | None = None,
-    ):
-        """
-        Run a full deliberation synchronously, yielding events.
-
-        `default_models` is a dict {"fast": str, "balanced": str, "powerful": str}.
-        A bare string is also accepted for backward compatibility — it becomes
-        the value for all three tiers.
-        Returns a list of SessionEvent objects.
-        """
-        # Normalise default_models into a tier dict
-        if isinstance(default_models, str):
-            tier_models = {"fast": default_models, "balanced": default_models, "powerful": default_models}
-        else:
-            balanced = default_models.get("balanced") or "auto"
-            tier_models = {
-                "fast": default_models.get("fast") or balanced,
-                "balanced": balanced,
-                "powerful": default_models.get("powerful") or balanced,
-            }
-
-        _resolved: dict[str, str] = {}
-
-        def resolve_tier(tier: str | None) -> str:
-            name = tier_models.get(tier or "balanced", tier_models["balanced"])
-            if name not in _resolved:
-                _resolved[name] = resolve_model(name, self.api_key or None)
-            return _resolved[name]
-
-        # Legacy alias for any code below that still references default_model
-        default_model = tier_models["balanced"]
-
-        events = []
-        all_responses = []
-        total_usage = UsageData()
-
-        current_date = datetime.now().strftime("%Y-%m-%d")
-
-        # ─── Pre-Check (Phase 2) ───
-        if pre_check_enabled and not bypass_pre_check:
-            # Pre-check is a cheap clarity scan — run it on the Fast tier.
-            pre_check_model = tier_models["fast"]
-            
-            pre_check_data = self._run_pre_check(statement, council_name, pre_check_model)
-            result = pre_check_data["result"]
-            usage = pre_check_data["usage"]
-            
-            total_usage.prompt_tokens += usage.prompt_tokens
-            total_usage.completion_tokens += usage.completion_tokens
-            total_usage.total_tokens += usage.total_tokens
-            total_usage.cost += usage.cost
-            
-            if result.get("status") == "needs_clarification":
-                events.append(SessionEvent(
-                    type="pre_check",
-                    data={
-                        "questions": result.get("questions", []),
-                        "understood": result.get("understood", ""),
-                        "cost": usage.cost
-                    }
-                ))
-                # End session here
-                events.append(SessionEvent(
-                    type="complete",
-                    data={
-                        "total_cost_usd": round(total_usage.cost, 6),
-                        "total_tokens": total_usage.total_tokens,
-                    },
-                ))
-                return events
-
-        # ─── Search Context Injection (Local Provider) ───
-        search_context = ""
-        use_online_model_suffix = False
-
-        if web_search_enabled:
-            # Check provider
-            if web_search_provider == "local":
-                # Perform local search
-                try:
-                    from engine.search import search_web
-                    logger.info(f"Performing local web search for: {statement[:50]}...")
-                    results = search_web(statement)
-                    search_context = f"\n\n### WEB SEARCH DEBUG CONTEXT ###\n{results}\n\n(This information was retrieved from a live web search. Use it if relevant to the user's request.)\n"
-                except Exception as e:
-                    logger.error(f"Local search failed: {e}")
-                    events.append(SessionEvent(type="error", data={"message": f"Local search failed: {e}"}))
-            else:
-                # Default to native (OpenRouter)
-                use_online_model_suffix = True
-
-        # Phase 1: Call each councillor
-        for c in councillors:
-            events.append(SessionEvent(
-                type="councillor_start",
-                data={"councillor_id": c["id"], "councillor_name": c["name"]}
-            ))
-
-            # Precedence: explicit model_override > tier-resolved model > balanced default
-            model = (resolve_model(c["model_override"], self.api_key or None) if c.get("model_override") else resolve_tier(c.get("model_tier")))
-
-            # Apply :online suffix only for OpenRouter models — Ollama has no online routing.
-            if web_search_enabled and use_online_model_suffix and needs_openrouter_key(model):
-                if not model.endswith(":online") and not model.endswith(":free"):
-                    model = model + ":online"
-
-            # Prefer rich instructions from HOCON; fall back to generic prompt
-            if c.get("instructions"):
-                system_prompt = c["instructions"]
-            else:
-                system_prompt = (
-                    f"You are {c['name']}.\n\n"
-                    f"{c['role_description']}\n\n"
-                    f"Your expertise area is: {c.get('expertise_area', 'General')}\n"
-                    f"Your perspective bias is: {c.get('perspective', 'neutral')}\n\n"
-                    f"Keep your response concise (150-250 words). Use plain language."
-                )
-            
-            # Prepend date context
-            system_prompt = f"Current Date: {current_date}\n\n" + system_prompt
-            
-            # Inject search context if present
-            # Inject search context if present
-            if search_context:
-                system_prompt = system_prompt + "\n\n" + search_context
-
-            try:
-                response_text, usage = self._call_llm(model, system_prompt, statement)
-                stance = self._infer_stance(c.get("perspective", "neutral"), response_text)
-
-                result = CouncillorResult(
-                    councillor_id=c["id"],
-                    councillor_name=c["name"],
-                    councillor_role=c.get("expertise_area", ""),
-                    response_text=response_text,
-                    stance=stance,
-                    model_used=model,
-                    usage=usage,
-                )
-                all_responses.append(result)
-
-                total_usage.prompt_tokens += usage.prompt_tokens
-                total_usage.completion_tokens += usage.completion_tokens
-                total_usage.total_tokens += usage.total_tokens
-                total_usage.cost += usage.cost
-
-                events.append(SessionEvent(
-                    type="councillor_response",
-                    data={
-                        "councillor_id": c["id"],
-                        "councillor_name": c["name"],
-                        "councillor_role": c.get("expertise_area", ""),
-                        "response_text": response_text,
-                        "stance": stance,
-                        "model_used": model,
-                        "prompt_tokens": usage.prompt_tokens,
-                        "completion_tokens": usage.completion_tokens,
-                        "total_tokens": usage.total_tokens,
-                        "cost_usd": usage.cost,
-                    },
-                ))
-            except Exception as e:
-                events.append(SessionEvent(
-                    type="councillor_response",
-                    data={
-                        "councillor_id": c["id"],
-                        "councillor_name": c["name"],
-                        "councillor_role": c.get("expertise_area", ""),
-                        "response_text": f"Unable to respond: {str(e)[:100]}",
-                        "stance": "mixed",
-                        "model_used": model,
-                        "cost_usd": 0,
-                        "error": True,
-                    },
-                ))
-
-        # Phase 2: Coordinator synthesis
-        if not coordinator_instructions:
-            coordinator_instructions = (
-                f"You are the coordinator of the {council_name}. "
-                "Synthesise the councillors' perspectives into a clear verdict.\n\n"
-                "Your verdict MUST include:\n"
-                "- A brief summary of what the user asked or stated.\n"
-                "- Where the councillors AGREE (common ground).\n"
-                "- Where the councillors DISAGREE (tensions or trade-offs).\n"
-                "- A balanced final recommendation.\n"
-                "- Suggested next steps.\n\n"
-                "At the end of your response, include a confidence assessment on a separate line:\n"
-                "CONFIDENCE: [Low/Medium/High]\n\n"
-                "Keep your language clear and accessible."
-            )
-        
-        # Prepend date context
-        coordinator_instructions = f"Current Date: {current_date}\n\n" + coordinator_instructions
-
-        # Build the user message with all councillor responses
-        synthesis_message = f"ORIGINAL STATEMENT:\n\"{statement}\"\n\nCOUNCILLOR RESPONSES:\n\n"
-        for r in all_responses:
-            synthesis_message += f"--- {r.councillor_name} ({r.councillor_role}) ---\n"
-            synthesis_message += f"{r.response_text}\n\n"
-        synthesis_message += "Please synthesise these perspectives into a clear, balanced verdict."
-
-        try:
-            coordinator_model = resolve_tier(coordinator_model_tier)
-
-            # Apply :online suffix only for OpenRouter models — Ollama has no online routing.
-            if web_search_enabled and use_online_model_suffix and needs_openrouter_key(coordinator_model):
-                if not coordinator_model.endswith(":online") and not coordinator_model.endswith(":free"):
-                    coordinator_model = coordinator_model + ":online"
-
-            # Inject search context if present
-            final_coordinator_instructions = coordinator_instructions
-            if search_context:
-                final_coordinator_instructions = coordinator_instructions + "\n\n" + search_context
-
-            # Coordinator needs more tokens than councillors — it synthesises all responses
-            verdict_text, verdict_usage = self._call_llm(
-                coordinator_model, final_coordinator_instructions, synthesis_message,
-                max_tokens=2500
-            )
-
-            if not verdict_text or not verdict_text.strip():
-                raise ValueError("Coordinator returned an empty response. The model may have hit a context or content limit.")
-
-            # Extract confidence from verdict text
-            confidence = "medium"
-            for line in verdict_text.split("\n"):
-                if "CONFIDENCE:" in line.upper():
-                    if "HIGH" in line.upper():
-                        confidence = "high"
-                    elif "LOW" in line.upper():
-                        confidence = "low"
-                    else:
-                        confidence = "medium"
-                    break
-
-            total_usage.prompt_tokens += verdict_usage.prompt_tokens
-            total_usage.completion_tokens += verdict_usage.completion_tokens
-            total_usage.total_tokens += verdict_usage.total_tokens
-            total_usage.cost += verdict_usage.cost
-
-            # Build model summary
-            model_counts = {}
-            for r in all_responses:
-                model_name = r.model_used.split("/")[-1] if "/" in r.model_used else r.model_used
-                model_counts[model_name] = model_counts.get(model_name, 0) + 1
-            model_summary = ", ".join(f"{name} ({count})" for name, count in model_counts.items())
-
-            events.append(SessionEvent(
-                type="verdict",
-                data={
-                    "verdict_text": verdict_text,
-                    "confidence": confidence,
-                    "total_cost_usd": round(total_usage.cost, 6),
-                    "total_tokens": total_usage.total_tokens,
-                    "model_summary": model_summary,
-                    "councillor_count": len(all_responses),
-                    "verdict_cost_usd": round(verdict_usage.cost, 6),
-                    "verdict_tokens": verdict_usage.total_tokens,
-                },
-            ))
-        except Exception as e:
-            events.append(SessionEvent(
-                type="error",
-                data={"message": f"Verdict generation failed: {str(e)[:200]}"},
-            ))
-
-        events.append(SessionEvent(
-            type="complete",
-            data={
-                "total_cost_usd": round(total_usage.cost, 6),
-                "total_tokens": total_usage.total_tokens,
-            },
-        ))
-
-        return events
+    def run_deliberation(self, statement: str, councillors: list[dict], council_name: str, **options) -> list["SessionEvent"]:
+        """run_deliberation_streaming for callers that want the finished list
+        of events instead of a stream. Same options; token events are left
+        out. Call it from a thread with no running event loop."""
+        async def collect():
+            return [
+                ev async for ev in self.run_deliberation_streaming(
+                    statement, councillors, council_name, **options)
+                if not ev.type.endswith("_token")
+            ]
+        return asyncio.run(collect())
 
     @staticmethod
     def get_engine_version() -> str:
@@ -474,19 +221,12 @@ class AgoraEngine:
         except Exception:
             return "unknown"
 
-    # ──────────────────────────────────────────────────────────────────────
-    # Streaming async path — used by /api/chamber/submit/stream so the UI
-    # can render tokens as they arrive AND so all councillors run in
-    # parallel instead of sequentially. The sync run_deliberation above is
-    # kept for MCP and session replay.
-    # ──────────────────────────────────────────────────────────────────────
-
     async def _call_llm_stream(
         self,
         model: str,
         system_prompt: str,
         user_message: str,
-        max_tokens: int = 1000,
+        max_tokens: int = MAX_TOKENS,
     ) -> AsyncGenerator[dict, None]:
         """Async generator over llm-sidecar's stream. Yields
         {'type': 'token', 'text': str} per delta and finally
@@ -502,6 +242,8 @@ class AgoraEngine:
                     yield event
                 elif event["type"] == "usage":
                     yield {"type": "usage", "data": asdict(_usage(event["usage"]))}
+                elif event["type"] == "finish":
+                    yield event
         except Exception as e:
             logger.error(f"LLM stream failed (model={model}): {type(e).__name__}: {e}")
             raise
@@ -540,27 +282,38 @@ class AgoraEngine:
                 "powerful": default_models.get("powerful") or balanced,
             }
 
-        # Resolve "auto"/tier aliases once, off the event loop: picking may
-        # pretest models, which must not stall the other councillors' streams.
-        for _t, _name in list(tier_models.items()):
-            tier_models[_t] = await asyncio.to_thread(resolve_model, _name, self.api_key or None)
+        # Names like "auto" are resolved once each, off the event loop: picking
+        # may pretest models, which must not stall the other councillors.
+        resolved: dict[str, asyncio.Task] = {}
 
-        _resolved: dict[str, str] = {}
-
-        def resolve_tier(tier: str | None) -> str:
-            name = tier_models.get(tier or "balanced", tier_models["balanced"])
-            if name not in _resolved:
-                _resolved[name] = resolve_model(name, self.api_key or None)
-            return _resolved[name]
+        async def pick_model(override: str | None, tier: str | None) -> str:
+            name = override or tier_models.get(tier or "balanced", tier_models["balanced"])
+            if name not in resolved:
+                resolved[name] = asyncio.create_task(
+                    asyncio.to_thread(resolve_model, name, self.api_key or None))
+            # shield: one councillor timing out must not cancel it for the rest
+            model = await asyncio.shield(resolved[name])
+            # ":online" is OpenRouter's own web search; nobody else has it.
+            if use_online_model_suffix and needs_openrouter_key(model) \
+                    and not model.endswith((":online", ":free")):
+                model += ":online"
+            return model
 
         total_usage = UsageData()
         current_date = datetime.now().strftime("%Y-%m-%d")
 
         # ── Pre-check (still synchronous; cheap and structured) ──
         if pre_check_enabled and not bypass_pre_check:
-            pre_check_data = await asyncio.to_thread(
-                self._run_pre_check, statement, council_name, tier_models["fast"]
-            )
+            fast = tier_models["fast"]
+            try:
+                pre_check_data = await asyncio.wait_for(
+                    asyncio.to_thread(self._run_pre_check, statement, council_name, fast),
+                    _time_limit(fast),
+                )
+            except TimeoutError:
+                # The pre-check is optional: carry on without it.
+                logger.error(f"Pre-check timed out (model={fast})")
+                pre_check_data = {"result": {"status": "proceed"}, "usage": UsageData()}
             result = pre_check_data["result"]
             usage = pre_check_data["usage"]
             total_usage.prompt_tokens += usage.prompt_tokens
@@ -620,64 +373,70 @@ class AgoraEngine:
             return base
 
         async def run_one(c: dict, rnd: int, user_message: str):
-            try:
-                model = (resolve_model(c["model_override"], self.api_key or None) if c.get("model_override") else resolve_tier(c.get("model_tier")))
-                if web_search_enabled and use_online_model_suffix and needs_openrouter_key(model):
-                    if not model.endswith(":online") and not model.endswith(":free"):
-                        model = model + ":online"
+            who = {
+                "councillor_id": c["id"],
+                "councillor_name": c["name"],
+                "councillor_role": c.get("expertise_area", ""),
+                "round": rnd,
+            }
+            # What is known if this fails before a model has been picked.
+            model = c.get("model_override") or tier_models.get(
+                c.get("model_tier") or "balanced", tier_models["balanced"])
+            limit = _time_limit(model)
+            text_parts: list[str] = []
+            u = asdict(UsageData())
+            finish = ""
 
-                await queue.put(SessionEvent("councillor_start", {
-                    "councillor_id": c["id"],
-                    "councillor_name": c["name"],
-                    "councillor_role": c.get("expertise_area", ""),
-                    "model_used": model,
-                    "round": rnd,
-                }))
-
-                text_parts: list[str] = []
-                usage_data = None
-                async for chunk in self._call_llm_stream(
-                    model, build_system_prompt(c), user_message
-                ):
-                    if chunk["type"] == "token":
-                        text_parts.append(chunk["text"])
-                        await queue.put(SessionEvent("councillor_token", {
-                            "councillor_id": c["id"],
-                            "delta": chunk["text"],
-                            "round": rnd,
-                        }))
-                    elif chunk["type"] == "usage":
-                        usage_data = chunk["data"]
-
-                response_text = "".join(text_parts)
-                stance = self._infer_stance(c.get("perspective", "neutral"), response_text)
-                u = usage_data or {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "cost": 0.0}
-
-                await queue.put(SessionEvent("councillor_response", {
-                    "councillor_id": c["id"],
-                    "councillor_name": c["name"],
-                    "councillor_role": c.get("expertise_area", ""),
-                    "response_text": response_text,
-                    "stance": stance,
-                    "model_used": model,
+            def result(**extra) -> SessionEvent:
+                return SessionEvent("councillor_response", {
+                    **who, "model_used": model,
                     "prompt_tokens": u["prompt_tokens"],
                     "completion_tokens": u["completion_tokens"],
                     "total_tokens": u["total_tokens"],
-                    "cost_usd": u["cost"],
-                    "round": rnd,
-                }))
+                    "cost_usd": u["cost"], **extra,
+                })
+
+            try:
+                async with asyncio.timeout(limit) as clock:
+                    model = await pick_model(c.get("model_override"), c.get("model_tier"))
+                    if _time_limit(model) != limit:  # "auto" turned out to be local
+                        limit = _time_limit(model)
+                        clock.reschedule(asyncio.get_running_loop().time() + limit)
+                    await queue.put(SessionEvent("councillor_start", {**who, "model_used": model}))
+
+                    async for chunk in self._call_llm_stream(
+                        model, build_system_prompt(c), user_message
+                    ):
+                        if chunk["type"] == "token":
+                            text_parts.append(chunk["text"])
+                            await queue.put(SessionEvent("councillor_token", {
+                                "councillor_id": c["id"],
+                                "delta": chunk["text"],
+                                "round": rnd,
+                            }))
+                        elif chunk["type"] == "usage":
+                            u = chunk["data"]
+                        elif chunk["type"] == "finish":
+                            finish = chunk.get("reason") or ""
+
+                response_text = "".join(text_parts)
+                if not response_text.strip():
+                    raise NoAnswer(
+                        f"{model} used its whole {MAX_TOKENS:,}-token limit on thinking and "
+                        "gave no answer. Raise AGORA_MAX_TOKENS or pick another model."
+                        if finish == "length" else f"{model} returned a blank answer."
+                    )
+                await queue.put(result(
+                    response_text=response_text,
+                    stance=self._infer_stance(c.get("perspective", "neutral"), response_text),
+                ))
             except Exception as e:
-                await queue.put(SessionEvent("councillor_response", {
-                    "councillor_id": c["id"],
-                    "councillor_name": c["name"],
-                    "councillor_role": c.get("expertise_area", ""),
-                    "response_text": f"Unable to respond: {str(e)[:120]}",
-                    "stance": "mixed",
-                    "model_used": (resolve_model(c["model_override"], self.api_key or None) if c.get("model_override") else resolve_tier(c.get("model_tier"))),
-                    "cost_usd": 0,
-                    "error": True,
-                    "round": rnd,
-                }))
+                reason = _failure_reason(e, model, limit)
+                logger.error(f"{c['name']} failed (model={model}): {reason}")
+                await queue.put(result(
+                    response_text=f"Unable to respond: {reason}",
+                    stance="mixed", error=True, error_reason=reason,
+                ))
             finally:
                 await queue.put(DONE)
 
@@ -702,11 +461,11 @@ class AgoraEngine:
                 if item.type == "councillor_response":
                     all_responses.append(item.data)
                     this_round.append(item.data)
-                    if not item.data.get("error"):
-                        total_usage.prompt_tokens += item.data.get("prompt_tokens", 0) or 0
-                        total_usage.completion_tokens += item.data.get("completion_tokens", 0) or 0
-                        total_usage.total_tokens += item.data.get("total_tokens", 0) or 0
-                        total_usage.cost += item.data.get("cost_usd", 0.0) or 0.0
+                    # Failures count too: a blank answer is still billed.
+                    total_usage.prompt_tokens += item.data.get("prompt_tokens", 0) or 0
+                    total_usage.completion_tokens += item.data.get("completion_tokens", 0) or 0
+                    total_usage.total_tokens += item.data.get("total_tokens", 0) or 0
+                    total_usage.cost += item.data.get("cost_usd", 0.0) or 0.0
                 yield item
             await asyncio.gather(*tasks, return_exceptions=True)
             # Council order, not finish order, so the next round reads the
@@ -715,6 +474,34 @@ class AgoraEngine:
                 (r for r in this_round if not r.get("error")),
                 key=lambda r: order.get(r["councillor_id"], 0),
             )
+            if not previous_round:
+                break  # nobody answered: there is nothing left to debate
+
+        failed = [
+            {
+                "councillor_id": r["councillor_id"],
+                "councillor": r["councillor_name"],
+                "model": r["model_used"],
+                "round": r["round"],
+                "reason": r["error_reason"],
+            }
+            for r in sorted(
+                (r for r in all_responses if r.get("error")),
+                key=lambda r: (r["round"], order.get(r["councillor_id"], 0)),
+            )
+        ]
+        if len(failed) == len(all_responses):
+            # A verdict on no answers would be the coordinator's own opinion.
+            yield SessionEvent("error", {
+                "message": "No councillor answered, so there is no verdict. " + " ".join(
+                    f"{f['councillor']}: {f['reason']}" for f in failed),
+                "failed": failed,
+            })
+            yield SessionEvent("complete", {
+                "total_cost_usd": round(total_usage.cost, 6),
+                "total_tokens": total_usage.total_tokens,
+            })
+            return
 
         # ── Phase 2: streaming coordinator ──
         ci = coordinator_instructions or (
@@ -750,32 +537,53 @@ class AgoraEngine:
             ):
                 synthesis_message += f"--- {r['councillor_name']} ({r.get('councillor_role', '')}) ---\n"
                 synthesis_message += f"{r['response_text']}\n\n"
+        if failed:
+            synthesis_message += (
+                "DID NOT ANSWER (technical failure, not an abstention; do not guess their "
+                "views, and mention the gap if it matters to the verdict):\n"
+                + "".join(
+                    f"- {f['councillor']}" + (f" (round {f['round']})" if rounds > 1 else "") + "\n"
+                    for f in failed)
+                + "\n"
+            )
         synthesis_message += "Please synthesise these perspectives into a clear, balanced verdict."
-
-        coordinator_model = resolve_tier(coordinator_model_tier)
-        if web_search_enabled and use_online_model_suffix and needs_openrouter_key(coordinator_model):
-            if not coordinator_model.endswith(":online") and not coordinator_model.endswith(":free"):
-                coordinator_model = coordinator_model + ":online"
 
         final_ci = ci + ("\n\n" + search_context if search_context else "")
 
+        coordinator_model = tier_models.get(
+            coordinator_model_tier or "balanced", tier_models["balanced"])
+        limit = _time_limit(coordinator_model)
         try:
+            async with asyncio.timeout(limit):
+                coordinator_model = await pick_model(None, coordinator_model_tier)
+            limit = _time_limit(coordinator_model)
             yield SessionEvent("verdict_start", {"model_used": coordinator_model})
 
             text_parts: list[str] = []
             verdict_usage = None
-            async for chunk in self._call_llm_stream(
-                coordinator_model, final_ci, synthesis_message, max_tokens=2500
-            ):
-                if chunk["type"] == "token":
-                    text_parts.append(chunk["text"])
-                    yield SessionEvent("verdict_token", {"delta": chunk["text"]})
-                elif chunk["type"] == "usage":
-                    verdict_usage = chunk["data"]
+            # Each wait gets what is left of the limit. (asyncio.timeout can't
+            # be held across a yield: it would also time the consumer.)
+            deadline = asyncio.get_running_loop().time() + limit
+            stream = self._call_llm_stream(
+                coordinator_model, final_ci, synthesis_message, max_tokens=VERDICT_MAX_TOKENS
+            )
+            try:
+                while True:
+                    async with asyncio.timeout_at(deadline):
+                        chunk = await anext(stream, None)
+                    if chunk is None:
+                        break
+                    if chunk["type"] == "token":
+                        text_parts.append(chunk["text"])
+                        yield SessionEvent("verdict_token", {"delta": chunk["text"]})
+                    elif chunk["type"] == "usage":
+                        verdict_usage = chunk["data"]
+            finally:
+                await stream.aclose()
 
             verdict_text = "".join(text_parts)
             if not verdict_text.strip():
-                raise ValueError("Coordinator returned an empty response.")
+                raise NoAnswer(f"{coordinator_model} returned a blank verdict.")
 
             confidence = "medium"
             for line in verdict_text.split("\n"):
@@ -795,7 +603,7 @@ class AgoraEngine:
             model_counts: dict[str, int] = {}
             seen_ids: set[str] = set()
             for r in all_responses:
-                if r["councillor_id"] in seen_ids:
+                if r.get("error") or r["councillor_id"] in seen_ids:
                     continue
                 seen_ids.add(r["councillor_id"])
                 mu = r.get("model_used", "") or ""
@@ -811,12 +619,16 @@ class AgoraEngine:
                 "total_tokens": total_usage.total_tokens,
                 "model_summary": model_summary,
                 "councillor_count": len({r["councillor_id"] for r in all_responses if not r.get("error")}),
+                "council_size": len(councillors),
+                "failed": failed,
                 "rounds": rounds,
                 "verdict_cost_usd": round((verdict_usage or {}).get("cost", 0.0), 6) if verdict_usage else 0.0,
                 "verdict_tokens": (verdict_usage or {}).get("total_tokens", 0) if verdict_usage else 0,
             })
         except Exception as e:
-            yield SessionEvent("error", {"message": f"Verdict generation failed: {str(e)[:200]}"})
+            reason = _failure_reason(e, coordinator_model, limit)
+            logger.error(f"Verdict failed (model={coordinator_model}): {reason}")
+            yield SessionEvent("error", {"message": f"Verdict generation failed: {reason}", "failed": failed})
 
         yield SessionEvent("complete", {
             "total_cost_usd": round(total_usage.cost, 6),

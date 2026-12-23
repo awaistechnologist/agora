@@ -463,6 +463,9 @@ export default function Settings() {
                         const m = models.find(x => x.id === id)
                         const job = JOBS.find(x => x.id === id)
                         const label = m ? m.name : job ? job.name : (id || '—')
+                        // An OpenRouter id missing from OpenRouter's list has been withdrawn.
+                        const gone = models.length > 0 && !m && !job && id?.includes('/')
+                            && !/^(ollama|local|claude|claude-api)\//.test(id)
                         return (
                             <div
                                 key={s.key}
@@ -482,6 +485,7 @@ export default function Settings() {
                                 <div style={{ minWidth: 0, flex: 1 }}>
                                     <div style={{ fontSize: '10px', fontWeight: 700, color: 'var(--color-text-muted)', textTransform: 'uppercase', letterSpacing: '0.05em' }}>Default {s.label}</div>
                                     <div style={{ fontSize: '12px', fontWeight: 500, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }} title={label}>{label}</div>
+                                    {gone && <div style={{ fontSize: '11px', color: '#DC2626' }}>No longer available: pick another</div>}
                                 </div>
                             </div>
                         )

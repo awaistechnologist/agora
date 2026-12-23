@@ -935,12 +935,23 @@ def get_council(db: Session, council_id: str) -> dict | None:
     }
 
 
+def _unique_name(db: Session, name: str) -> str:
+    """The name, or "Name (2)", "Name (3)"... if a council already has it.
+    Councils can be asked for by name, so two must not share one."""
+    name = name.strip()
+    taken = {n.strip().lower() for (n,) in db.query(CouncilRow.name).all()}
+    candidate, i = name, 2
+    while candidate.lower() in taken:
+        candidate, i = f"{name} ({i})", i + 1
+    return candidate
+
+
 def create_council(db: Session, data: dict) -> dict:
-    """Create a new custom council."""
+    """Create a new custom council. If the name is taken, a number is added."""
     council_id = str(uuid.uuid4())
     council = CouncilRow(
         id=council_id,
-        name=data["name"],
+        name=_unique_name(db, data["name"]),
         description=data["description"],
         icon=data.get("icon", "users"),
         is_default=False,
@@ -954,7 +965,7 @@ def create_council(db: Session, data: dict) -> dict:
     db.add(council)
     db.flush()
 
-    for i, c in enumerate(data.get("councillors", [])):
+    for i, c in enumerate(data.get("councillors") or []):
         councillor = CouncillorRow(
             id=str(uuid.uuid4()),
             council_id=council_id,
@@ -971,6 +982,21 @@ def create_council(db: Session, data: dict) -> dict:
 
     db.commit()
     return get_council(db, council_id)
+
+
+def find_councils(db: Session, id_or_name: str) -> list[CouncilRow]:
+    """Active councils matching an id or a name. An exact id wins, then exact
+    names, then names containing the text. More than one result means the
+    name is ambiguous: the caller must ask, not pick."""
+    active = db.query(CouncilRow).filter(CouncilRow.is_active == True).order_by(CouncilRow.name).all()  # noqa: E712
+    q = id_or_name.strip().lower()
+    if not q:
+        return []
+    return (
+        [c for c in active if c.id.lower() == q]
+        or [c for c in active if c.name.strip().lower() == q]
+        or [c for c in active if q in c.name.lower()]
+    )
 
 
 def update_council(db: Session, council_id: str, data: dict) -> dict | None:

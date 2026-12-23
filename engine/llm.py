@@ -17,7 +17,7 @@ from __future__ import annotations
 import os
 import threading
 
-from llm_sidecar import Sidecar
+from llm_sidecar import Sidecar, catalogue
 
 OLLAMA_HOST = os.getenv("OLLAMA_HOST", "http://localhost:11434")
 OLLAMA_PREFIX = "ollama/"
@@ -100,3 +100,39 @@ def needs_openrouter_key(model: str | None) -> bool:
     if m in TIER_ALIASES or m in LOCAL_JOBS or m == "":
         return False
     return not m.startswith(("ollama/", "local/", "claude/", "claude-api/"))
+
+
+def is_local(model: str | None) -> bool:
+    """Whether this name or id runs on this Mac."""
+    m = _name(model)
+    return m in LOCAL_JOBS or m.startswith(("ollama/", "local/"))
+
+
+def replace_withdrawn(tiers: dict[str, str], api_key: str | None = None) -> tuple[dict[str, str], list[str]]:
+    """Swap out default models that OpenRouter no longer offers, which would
+    fail every call with a 404. Returns the models to use and a sentence for
+    each swap, so that the user is told. Free models are replaced by free
+    ones. Only for the default slots: a model pinned to a councillor is
+    someone's explicit choice, so that one fails and says why."""
+    named = {t: m for t, m in tiers.items() if "/" in (m or "") and needs_openrouter_key(m)}
+    if not named:
+        return tiers, []
+    sc = get_sidecar(api_key)
+    offered = {m.id for m in catalogue.openrouter_models(sc.config)}
+    if not offered:  # catalogue unreachable: that says nothing about the models
+        return tiers, []
+
+    out, notes = dict(tiers), []
+    for tier, model in named.items():
+        if model in offered or model.removesuffix(":online") in offered:
+            continue
+        budget = "free" if model.endswith(":free") else None
+        try:
+            out[tier] = sc.model_for(tier, budget=budget)
+        except Exception as e:
+            notes.append(f"The default {tier} model, {model}, is no longer available "
+                         f"and no replacement was found ({e}). Pick another in Settings.")
+            continue
+        notes.append(f"The default {tier} model, {model}, is no longer available. "
+                     f"Used {out[tier]} instead. Pick another in Settings.")
+    return out, notes
