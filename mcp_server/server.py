@@ -7,6 +7,7 @@ Uses stdio transport — compatible with Claude Desktop, Cursor, Windsurf, etc.
 Tools:
   - list_councils         — list all active councils
   - get_council_details   — details + councillors for a given council
+  - create_council        — add a new council
   - run_deliberation      — submit a statement, get a full verdict
 
 Usage (Claude Desktop config):
@@ -23,6 +24,7 @@ Usage (Claude Desktop config):
 import sys
 import os
 import logging
+from typing import Literal
 
 # ── path setup ────────────────────────────────────────────────────────────────
 # Ensure the repo root is on sys.path so backend/engine imports work
@@ -31,6 +33,7 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 from dotenv import load_dotenv
+from pydantic import ValidationError
 load_dotenv(os.path.join(_REPO_ROOT, ".env"))
 
 # ── silence noisy logs so they don't pollute stdio ────────────────────────────
@@ -44,8 +47,12 @@ try:
     from mcp.server import MCPServer as _Server
 except ImportError:  # mcp < 2.0
     from mcp.server.fastmcp import FastMCP as _Server
-from backend.database import get_db, SessionLocal
-from backend.services import council_service, chamber_service, settings_service
+from backend.database import SessionLocal, init_db
+from backend.models.council import CouncilCreate, CouncillorCreate
+from backend.services import council_service, chamber_service
+
+# Claude may start this before the web app has ever run on a new version.
+init_db()
 
 mcp = _Server(
     name="agora",
@@ -53,7 +60,8 @@ mcp = _Server(
         "Agora is a multi-perspective AI council system. "
         "Use list_councils to see available councils, then run_deliberation to "
         "get structured multi-perspective analysis of any statement, idea, or question. "
-        "Each council has specialist councillors that debate the topic, followed by a coordinator verdict."
+        "Each council has specialist councillors that debate the topic, followed by a coordinator verdict. "
+        "If none fits, create_council adds one."
     ),
 )
 
@@ -66,19 +74,16 @@ def _get_db():
 
 
 def _find_council(db, council_id_or_name: str):
-    """Find a council by exact id, or by case-insensitive name match."""
-    from backend.database import CouncilRow
-    # try exact id first
-    council = db.query(CouncilRow).filter(CouncilRow.id == council_id_or_name).first()
-    if council:
-        return council
-    # then case-insensitive name
-    councils = db.query(CouncilRow).filter(CouncilRow.is_active == True).all()
-    q = council_id_or_name.lower()
-    for c in councils:
-        if c.name.lower() == q or q in c.name.lower():
-            return c
-    return None
+    """(council, None), or (None, error dict) if none or several match."""
+    found = council_service.find_councils(db, council_id_or_name)
+    if len(found) == 1:
+        return found[0], None
+    if not found:
+        return None, {"error": f"No active council found matching '{council_id_or_name}'. Use list_councils to see available councils."}
+    return None, {
+        "error": f"'{council_id_or_name}' matches {len(found)} councils. Call again with the id of the one you want.",
+        "matches": [{"id": c.id, "name": c.name, "description": c.description} for c in found],
+    }
 
 
 # ── tools ─────────────────────────────────────────────────────────────────────
@@ -121,9 +126,9 @@ def get_council_details(council: str) -> dict:
     """
     db = _get_db()
     try:
-        row = _find_council(db, council)
-        if not row:
-            return {"error": f"No active council found matching '{council}'. Use list_councils to see available councils."}
+        row, problem = _find_council(db, council)
+        if problem:
+            return problem
         data = council_service.get_council(db, row.id)
         if not data:
             return {"error": "Council not found."}
@@ -144,6 +149,84 @@ def get_council_details(council: str) -> dict:
                 for c in data.get("councillors", [])
             ],
         }
+    finally:
+        db.close()
+
+
+@mcp.tool()
+def create_council(
+    name: str,
+    description: str,
+    councillors: list[CouncillorCreate],
+    coordinator_instructions: str = "",
+    coordinator_model_tier: Literal["fast", "balanced", "powerful"] = "balanced",
+    web_search_enabled: bool = False,
+) -> dict:
+    """
+    Create a new council and save it in Agora. Check list_councils first: an
+    existing council may already fit.
+
+    Args:
+        name:         Up to 60 characters. Must not already be in use.
+        description:  What the council is for, up to 300 characters.
+        councillors:  2 to 10 members, each with:
+            name              e.g. "The Sceptic"; unique within the council
+            role_description  one line on what they contribute
+            expertise_area    optional, e.g. "Risk Assessment"
+            perspective       "supportive", "neutral" (default), "critical"
+                              or "contrarian"
+            instructions      optional full system prompt. Give one for a
+                              distinctive voice, and say how long answers
+                              should be; without it a short one is built from
+                              the fields above
+            model_tier        optional: "fast", "balanced" (default) or
+                              "powerful", the user's default models
+            model_override    optional exact model, e.g. "claude/sonnet" or
+                              "ollama/llama3.2:3b". Only if the user chose it
+        coordinator_instructions: Optional prompt for whoever writes the
+                      verdict. Ask it to end with "CONFIDENCE: Low/Medium/High".
+        coordinator_model_tier:   Which default model writes the verdict.
+        web_search_enabled:       Give every member web search results on the
+                      statement. For topics that depend on current facts.
+
+    Returns the new council's id, to use with run_deliberation.
+    """
+    if not 2 <= len(councillors) <= 10:
+        return {"error": "A council needs 2 to 10 councillors."}
+    names = [c.name.strip().lower() for c in councillors]
+    if len(set(names)) != len(names):
+        return {"error": "Two councillors have the same name. Give each its own."}
+    for c in councillors:
+        if c.perspective not in ("supportive", "neutral", "critical", "contrarian"):
+            return {"error": f"{c.name}: perspective must be supportive, neutral, critical or contrarian."}
+        if c.model_tier not in (None, "fast", "balanced", "powerful"):
+            return {"error": f"{c.name}: model_tier must be fast, balanced or powerful."}
+    try:
+        data = CouncilCreate(
+            name=name.strip(), description=description.strip(), councillors=councillors,
+            coordinator_instructions=coordinator_instructions or None,
+            coordinator_model_tier=coordinator_model_tier,
+            web_search_enabled=web_search_enabled,
+            web_search_provider="local",  # works with every model, not only OpenRouter's
+        )
+    except ValidationError as e:
+        return {"error": "; ".join(f"{err['loc'][0]}: {err['msg']}" for err in e.errors())}
+    if not data.name or not data.description:
+        return {"error": "Give the council a name and a description."}
+
+    db = _get_db()
+    try:
+        same = [c for c in council_service.list_councils(db) if c["name"].strip().lower() == data.name.lower()]
+        if same:
+            return {"error": f"There is already a council called '{same[0]['name']}' (id {same[0]['id']}). Use it, or choose another name."}
+        made = council_service.create_council(db, data.model_dump())
+        return {
+            "id": made["id"],
+            "name": made["name"],
+            "councillors": [c["name"] for c in made["councillors"]],
+        }
+    except Exception as e:
+        return {"error": f"Could not create the council: {e}"}
     finally:
         db.close()
 
@@ -177,17 +260,22 @@ async def run_deliberation(
       - verdict:      The coordinator's final synthesis
       - confidence:   Low / Medium / High
       - responses:    List of individual councillor responses
+      - council_size, answered: how many councillors there are, and how many
+                      answered at least once
+      - failed:       Who did not answer, in which round, on which model and
+                      why. Tell the user if this isn't empty: the verdict was
+                      reached without those answers.
+      - warnings:     Anything else the user should know, e.g. a default model
+                      that was withdrawn and replaced for this run
       - total_cost_usd, total_tokens
       - error (if something went wrong)
     """
     db = _get_db()
     try:
         # Resolve council
-        row = _find_council(db, council)
-        if not row:
-            return {
-                "error": f"No active council found matching '{council}'. Use list_councils() to see available councils."
-            }
+        row, problem = _find_council(db, council)
+        if problem:
+            return problem
 
         # Councillors run in parallel. The service reports a missing
         # OpenRouter key itself, and only when a model actually needs one
@@ -209,6 +297,8 @@ async def run_deliberation(
         total_tokens = 0
         pre_check = None
         errors = []
+        failed = []
+        warnings = []
 
         for ev in events:
             t = ev.get("type")
@@ -224,6 +314,15 @@ async def run_deliberation(
                     "cost_usd": d.get("cost_usd", 0),
                     "round": d.get("round", 1),
                 })
+            elif t == "councillor_response":
+                failed.append({
+                    "councillor": d.get("councillor_name", ""),
+                    "model": d.get("model_used", ""),
+                    "round": d.get("round", 1),
+                    "reason": d.get("error_reason", ""),
+                })
+            elif t == "notice":
+                warnings.append(d.get("message", ""))
             elif t == "verdict":
                 verdict_text = d.get("verdict_text", "")
                 confidence = d.get("confidence", "medium")
@@ -250,14 +349,23 @@ async def run_deliberation(
             return pre_check
 
         if errors and not verdict_text:
-            return {"error": " | ".join(errors)}
+            # Whatever was said before it went wrong is still worth having.
+            return {
+                "error": " | ".join(errors),
+                "failed": failed,
+                "warnings": warnings,
+                "responses": responses,
+            }
 
         return {
             "council": row.name,
             "statement": statement,
             "verdict": verdict_text or "(no verdict generated)",
             "confidence": confidence,
-            "councillor_count": len({r["councillor"] for r in responses}),
+            "council_size": len(row.councillors),
+            "answered": len({r["councillor"] for r in responses}),
+            "failed": failed,
+            "warnings": warnings + errors,
             "rounds": rounds,
             "responses": responses,
             "total_cost_usd": round(total_cost, 6),
